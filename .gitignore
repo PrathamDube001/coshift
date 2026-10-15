@@ -1,0 +1,21 @@
+# gitignore files for kimiko 
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Kimiko Specific Backups
+*.bak
+
+# Testing
+.pytest_cache/
+.coverage
+
+# Packaging
+*.egg-info/
+build/
+dist/
+
+# Environments & Editors
+.vscode/
+.env
