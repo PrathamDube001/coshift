@@ -665,6 +665,28 @@ for x in items:
         candidates = analyzer.find_candidates()
         assert len(candidates) == 0
 
+    def test_no_match_int_zero_accumulator(self):
+        """Test that `found = 0` is not treated as a boolean accumulator (0 == False)."""
+        source = """found = 0
+for x in items:
+    if x > 10:
+        found = True
+        break"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
+    def test_no_match_int_one_accumulator(self):
+        """Test that `all_ok = 1` is not treated as a boolean accumulator (1 == True)."""
+        source = """all_ok = 1
+for x in items:
+    if x <= 0:
+        all_ok = False
+        break"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
     def test_all_loop_async(self):
         """Test async for loop with all()."""
         source = """async def f():
@@ -738,6 +760,38 @@ class TestAnalyzerIdentityCompare:
     def test_no_match_other_constants(self):
         """Test that other constants are not matched."""
         source = """if x == 5:
+    pass"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
+    def test_no_match_int_zero(self):
+        """Test that `x == 0` is not matched (0 == False in Python)."""
+        source = """if x == 0:
+    pass"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
+    def test_no_match_int_one(self):
+        """Test that `x == 1` is not matched (1 == True in Python)."""
+        source = """if x == 1:
+    pass"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
+    def test_no_match_modulo_zero(self):
+        """Test that `x % 2 == 0` is not matched as an identity compare."""
+        source = """if x % 2 == 0:
+    pass"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
+    def test_no_match_int_ne_zero(self):
+        """Test that `x != 0` is not matched (0 == False in Python)."""
+        source = """if x != 0:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()

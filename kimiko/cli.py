@@ -7,7 +7,7 @@ and applying conservative Python code optimizations.
 import argparse
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from kimiko import __version__
 from kimiko.preview import PreviewGenerator
@@ -25,24 +25,26 @@ def collect_python_files(path: Path) -> list[Path]:
     return []
 
 
-def safe_print(text: str) -> None:
+def safe_print(*args: object, **kwargs: Any) -> None:
     """Print text handling encoding errors gracefully."""
+    text = " ".join(str(a) for a in args)
     try:
-        print(text)
+        print(text, **kwargs)
     except UnicodeEncodeError:
         # Replace non-encodable characters with backslash escapes
         safe_text = text.encode(sys.stdout.encoding or 'utf-8', errors='backslashreplace').decode(sys.stdout.encoding or 'utf-8')
-        print(safe_text)
+        print(safe_text, **kwargs)
 
 
-def safe_print_stderr(text: str) -> None:
+def safe_print_stderr(*args: object, **kwargs: Any) -> None:
     """Print text to stderr handling encoding errors gracefully."""
+    text = " ".join(str(a) for a in args)
     try:
-        print(text, file=sys.stderr)
+        print(text, file=sys.stderr, **kwargs)
     except UnicodeEncodeError:
         # Replace non-encodable characters with backslash escapes
         safe_text = text.encode(sys.stderr.encoding or 'utf-8', errors='backslashreplace').decode(sys.stderr.encoding or 'utf-8')
-        print(safe_text, file=sys.stderr)
+        print(safe_text, file=sys.stderr, **kwargs)
 
 
 def print_error(message: str) -> None:

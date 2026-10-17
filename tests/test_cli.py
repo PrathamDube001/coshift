@@ -176,6 +176,19 @@ class TestCLIDiff:
         assert "--- a/" in stdout
         assert "result = [x * 2 for x in items]" in stdout
 
+    def test_diff_color_accepts_end_kwarg(self, tmp_path: Path):
+        """Test diff --color exercises safe_print(line, end='') without TypeError."""
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        file_path = tmp_path / "safe.py"
+        file_path.write_text(source)
+
+        exit_code, stdout, stderr = run_cli(["diff", str(file_path), "--color"])
+
+        assert exit_code == 0
+        assert "TypeError" not in stderr
+        # Context lines are printed with end="" and must be present.
+        assert "for x in items:" in stdout
+
 
 class TestCLIApply:
     """Tests for `kimiko apply` command."""

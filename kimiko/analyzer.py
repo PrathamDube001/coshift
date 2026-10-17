@@ -556,7 +556,9 @@ class CodeAnalyzer:
         if not isinstance(stmt1.value, ast.Constant):
             return None
         init_val = stmt1.value.value
-        if init_val not in (True, False):
+        # Identity checks, not membership: `0 == False` and `1 == True`, so
+        # `init_val in (True, False)` would wrongly match the integers 0 and 1.
+        if not (init_val is True or init_val is False):
             return None
         # True -> all(), False -> any()
         is_any = not init_val
@@ -680,7 +682,14 @@ class CodeAnalyzer:
         comparator = compare_node.comparators[0]
         if not isinstance(comparator, ast.Constant):
             return
-        if comparator.value not in (None, True, False):
+        # Use identity checks, not membership: `0 == False` and `1 == True` in
+        # Python, so `value in (None, True, False)` would wrongly match the
+        # integer literals 0 and 1 (e.g. `item % 2 == 0`).
+        if not (
+            comparator.value is None
+            or comparator.value is True
+            or comparator.value is False
+        ):
             return
 
         original_code = self._get_source_segment(compare_node)

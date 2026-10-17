@@ -19,3 +19,6 @@ dist/
 # Environments & Editors
 .vscode/
 .env
+
+#Test cases
+kimiko_test_corpus/
