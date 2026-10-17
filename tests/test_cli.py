@@ -499,5 +499,100 @@ class TestCLIEndToEnd:
         assert "print(y)" in new_content
 
 
+class TestCLIDirectoryScanning:
+    """Tests for directory scanning, headers and aggregate error reporting."""
+
+    def test_directory_prints_file_headers(self, tmp_path: Path):
+        """Each file in a directory run gets a clean header."""
+        (tmp_path / "a.py").write_text(
+            "result = []\nfor x in items:\n    result.append(x * 2)"
+        )
+
+        exit_code, stdout, stderr = run_cli(["check", str(tmp_path)])
+
+        assert exit_code == 0
+        assert "\n=== Scanning: a.py ===" in stdout
+
+    def test_directory_summary_totals(self, tmp_path: Path):
+        """A directory run ends with aggregated totals."""
+        (tmp_path / "safe.py").write_text(
+            "result = []\nfor x in items:\n    result.append(x * 2)"
+        )
+        (tmp_path / "unsafe.py").write_text(
+            "result = []\nfor x in items:\n    result.append(x)\nprint(x)"
+        )
+
+        exit_code, stdout, stderr = run_cli(["check", str(tmp_path)])
+
+        assert exit_code == 0
+        assert "Directory Scan Summary" in stdout
+        assert "Files scanned: 2" in stdout
+        assert "Total safe optimizations found: 1" in stdout
+        assert "Total hazards blocked: 1" in stdout
+        assert "Bug Report:" in stdout
+        assert "No errors" in stdout
+
+    def test_directory_continues_after_syntax_error(self, tmp_path: Path):
+        """A crashing file is reported without aborting the whole run."""
+        (tmp_path / "broken.py").write_text("def foo(\n    pass")
+        (tmp_path / "safe.py").write_text(
+            "result = []\nfor x in items:\n    result.append(x * 2)"
+        )
+
+        exit_code, stdout, stderr = run_cli(["check", str(tmp_path)])
+
+        assert exit_code == 1
+        # Warning on stderr mentioning the syntax error and the file.
+        assert "Syntax error" in stderr
+        assert "broken.py" in stderr
+        # The healthy file is still processed.
+        assert "SAFE & VERIFIED" in stdout
+        # Bug report lists the failed file.
+        assert "Bug Report:" in stdout
+        assert "broken.py" in stdout
+
+    def test_directory_continues_after_unicode_error(self, tmp_path: Path):
+        """Non-UTF-8 files are reported and skipped, not fatal."""
+        (tmp_path / "binary.py").write_bytes(b"\xff\xfe\x00\x00not utf8")
+        (tmp_path / "safe.py").write_text(
+            "result = []\nfor x in items:\n    result.append(x * 2)"
+        )
+
+        exit_code, stdout, stderr = run_cli(["check", str(tmp_path)])
+
+        assert exit_code == 1
+        assert "binary.py" in stderr
+        assert "binary.py" in stdout
+        assert "Bug Report:" in stdout
+        # Healthy file still processed.
+        assert "SAFE & VERIFIED" in stdout
+
+    def test_diff_directory_prints_summary(self, tmp_path: Path):
+        """The diff command also emits the directory summary."""
+        (tmp_path / "safe.py").write_text(
+            "result = []\nfor x in items:\n    result.append(x * 2)"
+        )
+
+        exit_code, stdout, stderr = run_cli(["diff", str(tmp_path)])
+
+        assert exit_code == 0
+        assert "=== Scanning: safe.py ===" in stdout
+        assert "Directory Scan Summary" in stdout
+        assert "Total safe optimizations found: 1" in stdout
+
+    def test_apply_directory_prints_summary(self, tmp_path: Path):
+        """The apply command reports total optimizations applied."""
+        (tmp_path / "safe.py").write_text(
+            "result = []\nfor x in items:\n    result.append(x * 2)"
+        )
+
+        exit_code, stdout, stderr = run_cli(["apply", str(tmp_path)])
+
+        assert exit_code == 0
+        assert "Applied 1 optimization(s)" in stdout
+        assert "Directory Scan Summary" in stdout
+        assert "Total optimizations applied: 1" in stdout
+
+
 # Import AnalysisResult for type hints
 from kimiko.models import AnalysisResult

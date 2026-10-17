@@ -15,13 +15,17 @@ from kimiko.transformer import CodeTransformer
 
 
 def collect_python_files(path: Path) -> list[Path]:
-    """Collect all .py files from a path (file or directory)."""
+    """Collect all .py files from a path (file or directory).
+
+    Directories are scanned recursively with ``rglob('*.py')`` and the results
+    are sorted so that output is deterministic across runs and platforms.
+    """
     if path.is_file():
         if path.suffix == ".py":
             return [path]
         return []
-    elif path.is_dir():
-        return list(path.rglob("*.py"))
+    if path.is_dir():
+        return sorted(path.rglob("*.py"))
     return []
 
 
@@ -52,6 +56,52 @@ def print_error(message: str) -> None:
     safe_print_stderr(message)
 
 
+def _display_name(file_path: Path, root: Path) -> str:
+    """Return a concise display name for a file relative to the scan root."""
+    try:
+        return str(file_path.relative_to(root))
+    except ValueError:
+        return file_path.name
+
+
+def print_file_header(display_name: str) -> None:
+    """Print a clean header before processing a file."""
+    safe_print(f"\n=== Scanning: {display_name} ===")
+
+
+def _describe_error(exc: Exception) -> str:
+    """Build a safe, human-readable description of a processing failure."""
+    if isinstance(exc, SyntaxError):
+        return f"Syntax error: {exc}"
+    if isinstance(exc, UnicodeDecodeError):
+        return f"UTF-8 decode error: {exc}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def print_run_summary(
+    *,
+    files_scanned: int,
+    optimizations_label: str,
+    total_optimizations: int,
+    total_blocked: int,
+    errors: list[tuple[Path, str]],
+) -> None:
+    """Print the aggregated report for a directory run, including bug report."""
+    safe_print("\n" + "=" * 60)
+    safe_print("Directory Scan Summary")
+    safe_print("=" * 60)
+    safe_print(f"Files scanned: {files_scanned}")
+    safe_print(f"Total {optimizations_label}: {total_optimizations}")
+    safe_print(f"Total hazards blocked: {total_blocked}")
+    safe_print("Bug Report:")
+    if errors:
+        for file_path, reason in errors:
+            safe_print(f"  - {file_path}: {reason}")
+    else:
+        safe_print("  No errors - all files processed successfully.")
+    safe_print("=" * 60)
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     """Check command: analyze and report without modifying."""
     path = Path(args.path)
@@ -59,6 +109,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print_error(f"Error: Path not found: {path}")
         return 1
 
+    is_directory = path.is_dir()
     files = collect_python_files(path)
     if not files:
         print_error("No Python files found.")
@@ -67,21 +118,24 @@ def cmd_check(args: argparse.Namespace) -> int:
     transformer = CodeTransformer()
     preview = PreviewGenerator()
 
-    has_errors = False
+    errors: list[tuple[Path, str]] = []
+    total_safe = 0
+    total_blocked = 0
+
     for file_path in files:
+        if not args.json:
+            print_file_header(_display_name(file_path, path))
         try:
             source = file_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            print_error(f"Error: Cannot read {file_path} as UTF-8")
-            has_errors = True
+            result = transformer.transform_source(source, str(file_path))
+        except Exception as exc:  # noqa: BLE001 - bug hunting: never crash the CLI
+            reason = _describe_error(exc)
+            print_error(f"Warning: Failed to process {file_path}: {reason}")
+            errors.append((file_path, reason))
             continue
 
-        try:
-            result = transformer.transform_source(source, str(file_path))
-        except SyntaxError as e:
-            print_error(f"Error: Syntax error in {file_path}: {e}")
-            has_errors = True
-            continue
+        total_safe += len(result.safe_proposals)
+        total_blocked += len(result.blocked_proposals)
 
         if args.json:
             safe_print(preview.format_json_report(result))
@@ -93,7 +147,17 @@ def cmd_check(args: argparse.Namespace) -> int:
                 color=args.color,
             ))
 
-    return 1 if has_errors else 0
+    # Keep --json output machine-readable, so the summary is text-mode only.
+    if is_directory and not args.json:
+        print_run_summary(
+            files_scanned=len(files),
+            optimizations_label="safe optimizations found",
+            total_optimizations=total_safe,
+            total_blocked=total_blocked,
+            errors=errors,
+        )
+
+    return 1 if errors else 0
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
@@ -103,6 +167,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
         print_error(f"Error: Path not found: {path}")
         return 1
 
+    is_directory = path.is_dir()
     files = collect_python_files(path)
     if not files:
         print_error("No Python files found.")
@@ -111,23 +176,24 @@ def cmd_diff(args: argparse.Namespace) -> int:
     transformer = CodeTransformer()
     preview = PreviewGenerator()
 
+    errors: list[tuple[Path, str]] = []
     any_diffs = False
-    has_errors = False
+    total_safe = 0
+    total_blocked = 0
 
     for file_path in files:
+        print_file_header(_display_name(file_path, path))
         try:
             source = file_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            print_error(f"Error: Cannot read {file_path} as UTF-8")
-            has_errors = True
+            result = transformer.transform_source(source, str(file_path))
+        except Exception as exc:  # noqa: BLE001 - bug hunting: never crash the CLI
+            reason = _describe_error(exc)
+            print_error(f"Warning: Failed to process {file_path}: {reason}")
+            errors.append((file_path, reason))
             continue
 
-        try:
-            result = transformer.transform_source(source, str(file_path))
-        except SyntaxError as e:
-            print_error(f"Error: Syntax error in {file_path}: {e}")
-            has_errors = True
-            continue
+        total_safe += len(result.safe_proposals)
+        total_blocked += len(result.blocked_proposals)
 
         diff = preview.generate_unified_diff(result, context_lines=args.context)
         if diff:
@@ -150,7 +216,16 @@ def cmd_diff(args: argparse.Namespace) -> int:
     if not any_diffs:
         safe_print("No safe optimizations found.")
 
-    return 1 if has_errors else 0
+    if is_directory:
+        print_run_summary(
+            files_scanned=len(files),
+            optimizations_label="safe optimizations found",
+            total_optimizations=total_safe,
+            total_blocked=total_blocked,
+            errors=errors,
+        )
+
+    return 1 if errors else 0
 
 
 def cmd_apply(args: argparse.Namespace) -> int:
@@ -160,6 +235,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
         print_error(f"Error: Path not found: {path}")
         return 1
 
+    is_directory = path.is_dir()
     files = collect_python_files(path)
     if not files:
         print_error("No Python files found.")
@@ -168,21 +244,22 @@ def cmd_apply(args: argparse.Namespace) -> int:
     transformer = CodeTransformer()
     preview = PreviewGenerator()
 
-    has_errors = False
+    errors: list[tuple[Path, str]] = []
+    total_applied = 0
+    total_blocked = 0
+
     for file_path in files:
+        print_file_header(_display_name(file_path, path))
         try:
             source = file_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            print_error(f"Error: Cannot read {file_path} as UTF-8")
-            has_errors = True
+            result = transformer.transform_source(source, str(file_path))
+        except Exception as exc:  # noqa: BLE001 - bug hunting: never crash the CLI
+            reason = _describe_error(exc)
+            print_error(f"Warning: Failed to process {file_path}: {reason}")
+            errors.append((file_path, reason))
             continue
 
-        try:
-            result = transformer.transform_source(source, str(file_path))
-        except SyntaxError as e:
-            print_error(f"Error: Syntax error in {file_path}: {e}")
-            has_errors = True
-            continue
+        total_blocked += len(result.blocked_proposals)
 
         if not result.safe_proposals or result.transformed_source == result.original_source:
             safe_print(f"{file_path}: 0 changes applied (no safe optimizations)")
@@ -193,6 +270,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
             safe_print(f"{file_path}: Would apply {len(result.safe_proposals)} optimization(s) [DRY RUN]")
             if diff:
                 safe_print(diff)
+            total_applied += len(result.safe_proposals)
             continue
 
         if args.backup:
@@ -200,25 +278,38 @@ def cmd_apply(args: argparse.Namespace) -> int:
             try:
                 backup_path.write_text(source, encoding="utf-8")
             except OSError as e:
-                print_error(f"Error: Cannot write backup {backup_path}: {e}")
-                has_errors = True
+                reason = f"Cannot write backup {backup_path}: {e}"
+                print_error(f"Warning: {reason}")
+                errors.append((file_path, reason))
                 continue
 
         try:
             file_path.write_text(result.transformed_source, encoding="utf-8")
         except OSError as e:
-            print_error(f"Error: Cannot write {file_path}: {e}")
-            has_errors = True
+            reason = f"Cannot write {file_path}: {e}"
+            print_error(f"Warning: {reason}")
+            errors.append((file_path, reason))
             continue
 
         safe_print(f"{file_path}: Applied {len(result.safe_proposals)} optimization(s)")
+        total_applied += len(result.safe_proposals)
 
         # Report blocked proposals
-        blocked = [p for p in result.proposals if not (p.is_safe and p.verified)]
+        blocked = result.blocked_proposals
         if blocked:
             safe_print(f"  Skipped {len(blocked)} unsafe/unverified candidate(s)")
 
-    return 1 if has_errors else 0
+    if is_directory:
+        label = "optimizations that would be applied" if args.dry_run else "optimizations applied"
+        print_run_summary(
+            files_scanned=len(files),
+            optimizations_label=label,
+            total_optimizations=total_applied,
+            total_blocked=total_blocked,
+            errors=errors,
+        )
+
+    return 1 if errors else 0
 
 
 def cmd_rules(args: argparse.Namespace) -> int:
