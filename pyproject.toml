@@ -29,6 +29,10 @@ dev = [
     "mypy>=1.0",
     "ruff>=0.1.0",
 ]
+web = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+]
 
 [project.scripts]
 kimiko = "kimiko.cli:main"

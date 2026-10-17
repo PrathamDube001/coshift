@@ -1,0 +1,3 @@
+# Runtime dependencies for the Kimiko Web Playground backend (api/).
+fastapi>=0.110
+uvicorn>=0.27

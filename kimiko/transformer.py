@@ -278,6 +278,22 @@ class CodeTransformer:
         """
         self.analyzer = CodeAnalyzer(source_code)
         candidates = self.analyzer.find_candidates()
+        return self.transform_candidates(source_code, candidates, file_path)
+
+    def transform_candidates(
+        self,
+        source_code: str,
+        candidates: list[CandidatePattern],
+        file_path: str = "<string>",
+    ) -> AnalysisResult:
+        """Transform source using a caller-supplied, pre-filtered candidate list.
+
+        Runs the same safety analysis, equivalence verification and surgical
+        replacement as :meth:`transform_source`, but only for the candidates
+        given. This lets callers (such as the web API) enable or disable
+        individual optimization rules without reimplementing the pipeline.
+        """
+        self.analyzer = CodeAnalyzer(source_code)
 
         proposals: list[OptimizationProposal] = []
         verified_candidates: list[CandidatePattern] = []

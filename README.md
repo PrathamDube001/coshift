@@ -96,6 +96,53 @@ preview = PreviewGenerator()
 print(preview.generate_unified_diff(result))
 ```
 
+## Web Playground API
+
+The web playground is served by a small FastAPI bridge in `api/app.py` that
+exposes the same conservative pipeline over HTTP.
+
+```bash
+# Install the backend extras
+pip install -e ".[web]"
+
+# Start the service (http://localhost:8000)
+uvicorn api.app:app --reload
+```
+
+### `POST /api/analyze`
+
+Request body:
+
+```json
+{
+  "code": "result = []\nfor x in items:\n    result.append(x * 2)\n",
+  "enabled_rules": ["LOOP_TO_COMP", "DICT_GET", "LIST_TO_SET_IN"]
+}
+```
+
+`enabled_rules` is optional and defaults to every rule. It accepts `RuleID`
+member names (`"LOOP_TO_COMP"`) or values (`"loop_to_comprehension"`); unknown
+names are ignored.
+
+Response body:
+
+```json
+{
+  "transformed_code": "result = [x * 2 for x in items]\n",
+  "diff": "--- a/<string>\n+++ b/<string>\n...",
+  "applied": [
+    {"rule": "LOOP_TO_COMP", "line": 1, "description": "Convert a for-loop with list.append() into a list comprehension"}
+  ],
+  "blocked": [
+    {"rule": "ANY_ALL_LOOP", "line": 25, "hazard": "SCOPE_LEAK", "description": "..."}
+  ]
+}
+```
+
+Code that fails to parse returns HTTP `400` with a `detail` message. Only
+optimizations that pass **both** safety analysis and equivalence verification
+appear in `applied`.
+
 ## Supported Rules
 
 | Rule ID | Description | Before | After |
