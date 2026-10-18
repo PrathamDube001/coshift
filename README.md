@@ -109,6 +109,22 @@ pip install -e ".[web]"
 uvicorn api.app:app --reload
 ```
 
+### Web UI (Vite + React)
+
+The playground lives in `web/`. It uses Monaco for the Python editor and calls
+`/api/analyze` through the Vite dev proxy, so start the backend first.
+
+```bash
+cd web
+npm install
+npm run dev     # http://localhost:5173
+npm run build   # production bundle in web/dist/
+```
+
+The UI lets you edit Python, toggle which optimization rules are enabled, and
+inspect the transformed code, unified diff, applied optimizations, and blocked
+hazards side by side.
+
 ### `POST /api/analyze`
 
 Request body:
