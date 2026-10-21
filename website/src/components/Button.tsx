@@ -10,7 +10,9 @@ interface ButtonProps {
 }
 
 const VARIANTS: Record<'primary' | 'outline', string> = {
-  primary: 'bg-brand text-white hover:bg-brand/90',
+  // Ink on purple: both approved references set the label in black. It also
+  // clears AA contrast on the brand purple, where white does not.
+  primary: 'bg-brand text-ink hover:bg-brand/90',
   outline:
     'border border-hairline-strong text-white hover:border-white/40 hover:bg-white/5',
 }

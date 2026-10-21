@@ -21,21 +21,45 @@ export interface NavLink {
   current?: boolean
 }
 
-export const NAV_LINKS: NavLink[] = [
-  { label: 'Home', href: '#top', current: true },
-  { label: 'Features', href: '#features' },
-  { label: 'Safety', href: '#safety' },
-  { label: 'Examples', href: '/examples' },
-  { label: 'Roadmap', href: '/roadmap' },
-  { label: 'About', href: '/about' },
-]
+/**
+ * Nav targets for the page that is currently rendered.
+ *
+ * `Home`, `Features` and `Safety` are real pages and can be current; their
+ * links use `#top` on their own page and the absolute route everywhere else.
+ * `Examples`, `Roadmap` and `About` are pages that have not been built yet;
+ * those links 404 by design.
+ *
+ * There is no client router: every cross-page target is a normal anchor.
+ */
+export function navLinks(path: string): NavLink[] {
+  const onHome = path === '/'
+  const onFeatures = path === '/features'
+  const onSafety = path === '/safety'
+
+  return [
+    { label: 'Home', href: onHome ? '#top' : '/', current: onHome },
+    {
+      label: 'Features',
+      href: onFeatures ? '#top' : '/features',
+      current: onFeatures,
+    },
+    {
+      label: 'Safety',
+      href: onSafety ? '#top' : '/safety',
+      current: onSafety,
+    },
+    { label: 'Examples', href: '/examples' },
+    { label: 'Roadmap', href: '/roadmap' },
+    { label: 'About', href: '/about' },
+  ]
+}
 
 /**
  * Every "Get Started" points at the product overview, which is the only
- * destination available on this page. When a signup or install page exists,
- * change this single constant.
+ * destination available. When a signup or install page exists, change this
+ * single constant. The absolute form works from any page.
  */
-export const PRIMARY_CTA = '#features'
+export const PRIMARY_CTA = '/#features'
 
 export const SEE_EXAMPLES = '/examples'
 export const SAFETY_APPROACH = '/safety'

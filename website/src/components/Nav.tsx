@@ -4,7 +4,8 @@ import { Menu, X } from 'lucide-react'
 import BrandMark from './BrandMark'
 import Button from './Button'
 import Container from './Container'
-import { NAV_LINKS, PRIMARY_CTA } from '../data/home'
+import { navLinks, PRIMARY_CTA } from '../data/home'
+import { usePathname } from '../lib/router'
 import { cn } from '../lib/cn'
 
 /**
@@ -16,6 +17,8 @@ import { cn } from '../lib/cn'
  */
 export default function Nav(): JSX.Element {
   const [open, setOpen] = useState(false)
+  const path = usePathname()
+  const links = navLinks(path)
 
   useEffect(() => {
     if (!open) return
@@ -41,7 +44,7 @@ export default function Nav(): JSX.Element {
           </a>
 
           <ul className="hidden items-center gap-[41px] lg:flex">
-            {NAV_LINKS.map((link) => (
+            {links.map((link) => (
               <li key={link.href}>
                 <a
                   href={link.href}
@@ -63,7 +66,7 @@ export default function Nav(): JSX.Element {
             ))}
           </ul>
 
-          <div className="flex items-center gap-3 justify-self-end">
+          <div className="col-start-3 flex items-center gap-3 justify-self-end">
             {/* Below `sm` the header cannot hold the logo, the call to action
                 and the menu button at once, so the call to action moves into
                 the disclosure panel. */}
@@ -94,7 +97,7 @@ export default function Nav(): JSX.Element {
         <div id="mobile-nav" className="border-t border-hairline bg-ink lg:hidden">
           <Container>
             <ul className="flex flex-col py-2">
-              {NAV_LINKS.map((link) => (
+              {links.map((link) => (
                 <li key={link.href}>
                   <a
                     href={link.href}
@@ -115,7 +118,7 @@ export default function Nav(): JSX.Element {
                 <a
                   href={PRIMARY_CTA}
                   onClick={() => setOpen(false)}
-                  className="block rounded-lg bg-brand px-3 py-[13px] text-center text-[15px] font-semibold text-white"
+                  className="block rounded-lg bg-brand px-3 py-[13px] text-center text-[15px] font-semibold text-ink"
                 >
                   Get Started
                 </a>
