@@ -1,7 +1,7 @@
 export const MAX_PYTHON_FILE_BYTES = 512 * 1024;
 export const MAX_PYTHON_FILE_LABEL = "512 KB";
 
-export type PlaygroundFindingKind = "hazard" | "passed" | "unsupported" | "info";
+export type PlaygroundFindingKind = "hazard" | "applied" | "unsupported" | "info";
 
 export interface PlaygroundFinding {
   kind: PlaygroundFindingKind;
@@ -20,17 +20,23 @@ export interface PlaygroundDiffLine {
 
 export interface PlaygroundSafetyCounts {
   hazards: number;
-  passed: number;
+  applied: number;
   unsupported: number;
   total: number;
 }
+
+export type PlaygroundAnalysisOutcome = "proposed" | "blocked" | "none";
 
 export interface PlaygroundAnalysisResult {
   proposedCode: string | null;
   findings: PlaygroundFinding[];
   diff: PlaygroundDiffLine[] | null;
   summary: string | null;
+  outcome: PlaygroundAnalysisOutcome;
 }
+
+export type PlaygroundAnalysisErrorReason =
+  "syntax" | "too-large" | "invalid-request" | "unavailable" | "server" | "request";
 
 export interface PlaygroundSource {
   name: string;
@@ -43,7 +49,7 @@ export type PlaygroundAnalysisState =
   | { status: "idle" }
   | { status: "analyzing" }
   | { status: "not-connected"; message: string }
-  | { status: "error"; message: string }
+  | { status: "error"; message: string; reason: PlaygroundAnalysisErrorReason }
   | { status: "ready"; result: PlaygroundAnalysisResult };
 
 export type PlaygroundTabId = "analysis" | "diff" | "safety" | "findings";

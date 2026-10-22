@@ -31,14 +31,28 @@ import {
 import { CodeSurface } from "@/components/playground/SourceCode";
 import { proposedFileName } from "@/lib/playground/file";
 import type {
+  PlaygroundAnalysisErrorReason,
   PlaygroundAnalysisState,
   PlaygroundDiffLine,
   PlaygroundSource,
 } from "@/lib/playground/types";
 import { cn } from "@/lib/utils";
 
-type StageState = "pending" | "active" | "complete" | "error";
+type StageState = "pending" | "active" | "complete" | "error" | "skipped";
 type MobileView = "original" | "proposed" | "diff";
+
+const ERROR_TITLES: Record<PlaygroundAnalysisErrorReason, string> = {
+  syntax: "Invalid Python syntax",
+  "too-large": "Source exceeds analysis limits",
+  "invalid-request": "Analysis request rejected",
+  unavailable: "Backend unavailable",
+  server: "Analysis service error",
+  request: "Analysis failed",
+};
+
+function isRetryable(reason: PlaygroundAnalysisErrorReason): boolean {
+  return reason === "unavailable" || reason === "server" || reason === "request";
+}
 
 const STAGES = ["Source", "Analyze", "Transform", "Review"] as const;
 const MOBILE_VIEWS: ReadonlyArray<{ id: MobileView; label: string }> = [
@@ -69,7 +83,7 @@ function workflowStates(
   }
 
   if (analysis.status === "ready") {
-    transformState = "complete";
+    transformState = hasProposal ? "complete" : "skipped";
     if (hasProposal) reviewState = "active";
   }
 
@@ -80,6 +94,7 @@ function stageStatusText(state: StageState): string {
   if (state === "complete") return "complete";
   if (state === "active") return "current stage";
   if (state === "error") return "unavailable";
+  if (state === "skipped") return "no transformation applied";
   return "waiting";
 }
 
@@ -114,6 +129,7 @@ function WorkflowIndicator({
                   state === "complete" && "border-primary/50 bg-accent text-accent-foreground",
                   state === "active" && "border-primary bg-primary/15 text-foreground",
                   state === "error" && "border-destructive/50 bg-destructive/10 text-destructive",
+                  state === "skipped" && "border-warning/40 bg-warning/10 text-warning",
                   state === "pending" && "border-border bg-surface-2 text-muted-foreground",
                 )}
               >
@@ -132,7 +148,9 @@ function WorkflowIndicator({
                     ? "text-foreground"
                     : state === "error"
                       ? "text-destructive"
-                      : "text-muted-foreground",
+                      : state === "skipped"
+                        ? "text-warning"
+                        : "text-muted-foreground",
                 )}
               >
                 {stage}
@@ -272,7 +290,7 @@ function ProposedEmptyState({
 
   if (analysis.status === "error") {
     return (
-      <EmptyState icon={AlertTriangle} title="Proposal unavailable">
+      <EmptyState icon={AlertTriangle} title={ERROR_TITLES[analysis.reason]}>
         {analysis.message}
       </EmptyState>
     );
@@ -280,9 +298,17 @@ function ProposedEmptyState({
 
   if (analysis.status === "ready") {
     return (
-      <EmptyState icon={MinusCircle} title="No transformation proposed">
-        The analysis returned no proposed rewrite. Review the safety results and findings before
-        assuming why no change was offered.
+      <EmptyState
+        icon={MinusCircle}
+        title={
+          analysis.result.outcome === "blocked"
+            ? "Transformation blocked"
+            : "No transformation returned"
+        }
+      >
+        {analysis.result.outcome === "blocked"
+          ? "The engine rejected every candidate it considered. Review the Safety and Findings tabs for the reported hazards."
+          : "The analysis returned no proposed rewrite. Review the Safety and Findings tabs before assuming why no change was offered."}
       </EmptyState>
     );
   }
@@ -314,7 +340,7 @@ function MobileDiffPane({
   if (!source) {
     content = (
       <EmptyState icon={GitCompareArrows} title="No source loaded">
-        Upload a Python file before a comparison can be made.
+        Choose a Python file before a comparison can be made.
       </EmptyState>
     );
   } else if (analysis.status === "analyzing") {
@@ -325,8 +351,13 @@ function MobileDiffPane({
     );
   } else if (analysis.status === "ready" && (proposedCode === null || proposedCode.length === 0)) {
     content = (
-      <EmptyState icon={GitCompareArrows} title="No proposed change">
-        The analysis returned no proposed code, so there is no diff to display.
+      <EmptyState
+        icon={GitCompareArrows}
+        title={analysis.result.outcome === "blocked" ? "No applied changes" : "No proposed change"}
+      >
+        {analysis.result.outcome === "blocked"
+          ? "The engine blocked every candidate it considered, so no diff exists."
+          : "The analysis returned no proposed code, so there is no diff to display."}
       </EmptyState>
     );
   } else if (analysis.status !== "ready" || diff === null) {
@@ -520,7 +551,7 @@ export function CodeWorkspace({
   const analyzeLabel =
     analysis.status === "ready"
       ? "Re-analyze source"
-      : analysis.status === "error"
+      : analysis.status === "error" && isRetryable(analysis.reason)
         ? "Try analysis again"
         : "Analyze source";
 

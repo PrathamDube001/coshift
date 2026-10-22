@@ -24,7 +24,23 @@ function WorkspaceStatus({
     return <StatusPill tone="accent">Analysis returned</StatusPill>;
   }
   if (analysis.status === "error") {
-    return <StatusPill tone="danger">Analysis failed</StatusPill>;
+    const label =
+      analysis.reason === "syntax"
+        ? "Invalid Python syntax"
+        : analysis.reason === "too-large"
+          ? "Source too large"
+          : analysis.reason === "invalid-request"
+            ? "Request rejected"
+            : analysis.reason === "unavailable"
+              ? "Backend unavailable"
+              : analysis.reason === "server"
+                ? "Backend error"
+                : "Analysis failed";
+    return (
+      <StatusPill tone={analysis.reason === "unavailable" ? "warning" : "danger"}>
+        {label}
+      </StatusPill>
+    );
   }
   if (analysis.status === "not-connected" || !backendConfigured) {
     return <StatusPill tone="warning">Backend not connected</StatusPill>;
@@ -72,7 +88,7 @@ export function PlaygroundPage() {
             </h1>
             <p className="mt-1 max-w-2xl text-sm leading-relaxed text-muted-foreground">
               Compare complete Python source with the proposed transformation, then review the
-              returned analysis, diff, and safety evidence.
+              returned analysis, diff, and safety findings.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2" aria-live="polite">
@@ -128,7 +144,7 @@ export function PlaygroundPage() {
           <p className="flex items-center gap-2 font-mono text-[10px] leading-relaxed text-muted-foreground">
             <Info aria-hidden="true" className="h-3 w-3 shrink-0 text-muted-foreground" />
             {workspace.backendConfigured
-              ? "A Kimiko analysis endpoint is configured. Files are sent only when you choose Analyze."
+              ? "A Kimiko analysis endpoint is configured. Files are sent only when you press Analyze source."
               : "No analysis backend is configured. File selection is local, and no analysis is simulated."}
           </p>
         </div>

@@ -532,6 +532,7 @@ class CodeAnalyzer:
                 "iterable_node": iterable,
                 "key_var": key_var,
                 "val_var": val_var,
+                "value_node": body_stmt.value,
                 "following_stmts": following_stmts,
                 "enclosing_scope_node": enclosing_scope,
                 "is_async": is_async,

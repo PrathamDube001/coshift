@@ -56,8 +56,9 @@ function readArrayBuffer(file: File): Promise<ArrayBuffer> {
 }
 
 /**
- * Reads a local Python file without uploading it. The browser only receives the
- * File object after the user explicitly chooses or drops it.
+ * Read a Python file locally. Choosing or dropping a file does not send it
+ * anywhere; the Playground only POSTs its contents after the user presses
+ * Analyze.
  */
 export async function readPythonFile(file: File): Promise<PlaygroundSource> {
   const name = displayFileName(file.name);

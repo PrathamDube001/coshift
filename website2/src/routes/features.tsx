@@ -9,9 +9,17 @@ export const Route = createFileRoute("/features")({
   head: () => ({
     meta: [
       { title: "Features — Kimiko" },
-      { name: "description", content: "AST-based analysis, conservative refactoring, safety guardrails, surgical source edits and a review-first CLI." },
+      {
+        name: "description",
+        content:
+          "AST-based analysis, conservative refactoring, safety guardrails, surgical source edits and a review-first CLI.",
+      },
       { property: "og:title", content: "Features — Kimiko" },
-      { property: "og:description", content: "Precision before transformation: how Kimiko analyzes and proposes Python refactorings." },
+      {
+        property: "og:description",
+        content:
+          "Precision before transformation: how Kimiko analyzes and proposes Python refactorings.",
+      },
     ],
   }),
   component: Features,
@@ -54,7 +62,7 @@ function AstTree() {
   );
 }
 
-const CLI = `$ uv run kimiko examples/sample.py`;
+const CLI = `$ uv run kimiko path/to/file.py`;
 
 function Features() {
   return (
@@ -71,17 +79,35 @@ function Features() {
           title="Structure, not string matching."
           text="Python source is parsed into an Abstract Syntax Tree before any transformation is considered. Patterns are recognized by their structural shape — assignments, loops, calls — rather than by text."
         />
-        <Reveal delay={0.1}><AstTree /></Reveal>
+        <Reveal delay={0.1}>
+          <AstTree />
+        </Reveal>
       </section>
 
       <section className="border-y border-border bg-surface/40">
         <div className="mx-auto grid max-w-6xl gap-px px-5 py-24 md:grid-cols-3 md:gap-6">
           {[
-            { k: "02", t: "Conservative refactoring", d: "Kimiko focuses on transformations whose required conditions can actually be checked. If a precondition can't be established, the transformation isn't proposed." },
-            { k: "03", t: "Safety guardrails", d: "Hazard detection — SCOPE_LEAK, SELF_REFERENCE, SIDE_EFFECT_HAZARD — prevents unsafe transformations from being casually proposed." },
-            { k: "04", t: "Surgical source editing", d: "The goal is to change only the intended source region, preserving surrounding formatting and comments where supported." },
+            {
+              k: "02",
+              t: "Conservative refactoring",
+              d: "Kimiko focuses on transformations whose required conditions can actually be checked. If a precondition can't be established, the transformation isn't proposed.",
+            },
+            {
+              k: "03",
+              t: "Safety guardrails",
+              d: "Hazard detection — SCOPE_LEAK, SELF_REFERENCE, SIDE_EFFECT_HAZARD — prevents unsafe transformations from being casually proposed.",
+            },
+            {
+              k: "04",
+              t: "Surgical source editing",
+              d: "The goal is to change only the intended source region, preserving surrounding formatting and comments where supported.",
+            },
           ].map((f, i) => (
-            <Reveal key={f.k} delay={i * 0.1} className="card-lift rounded-lg border border-border bg-background p-7">
+            <Reveal
+              key={f.k}
+              delay={i * 0.1}
+              className="card-lift rounded-lg border border-border bg-background p-7"
+            >
               <p className="font-mono text-xs text-accent-foreground">{f.k}</p>
               <h3 className="mt-4 text-lg font-medium">{f.t}</h3>
               <p className="mt-3 text-sm leading-relaxed text-muted-foreground">{f.d}</p>
@@ -108,7 +134,7 @@ function Features() {
           <SectionHeading
             eyebrow="06 · CLI workflow"
             title="Run it from your terminal."
-            text="The current intended workflow is a single command that previews a proposal. It does not automatically rewrite production files."
+            text="Run a preview for any Python file from your terminal. The default command does not rewrite the file."
           />
           <Reveal delay={0.1}>
             <div className="overflow-hidden rounded-lg border border-border bg-surface">
@@ -116,13 +142,13 @@ function Features() {
                 <span className="font-mono text-[11px] text-muted-foreground">terminal</span>
                 <div className="flex items-center gap-2">
                   <IllustrativeTag />
-                  <CopyButton text="uv run kimiko examples/sample.py" label="Copy command" />
+                  <CopyButton text="uv run kimiko path/to/file.py" label="Copy command" />
                 </div>
               </div>
               <pre className="overflow-x-auto p-4 font-mono text-[12.5px] leading-6">
                 <span className="text-foreground">{CLI}</span>
                 {"\n"}
-                <span className="text-syn-com">› parsed examples/sample.py</span>
+                <span className="text-syn-com">› parsed path/to/file.py</span>
                 {"\n"}
                 <span className="text-syn-com">› pattern: list-append loop (line 2)</span>
                 {"\n"}
@@ -134,7 +160,7 @@ function Features() {
                 {"\n"}
                 <span className="text-destructive">- for item in items:</span>
                 {"\n"}
-                <span className="text-destructive">-     result.append(item * 2)</span>
+                <span className="text-destructive">{"-     result.append(item * 2)"}</span>
                 {"\n"}
                 <span className="text-success">+ result = [item * 2 for item in items]</span>
               </pre>
@@ -146,12 +172,14 @@ function Features() {
       <section className="mx-auto max-w-6xl px-5 pb-24">
         <Reveal>
           <CodePanel
-            title="examples/sample.py"
+            title="your_script.py"
             code={`# Comments around the edited region are kept where supported\nitems = load_items()\n\nresult = []\nfor item in items:\n    result.append(item * 2)\n\nprint(result)  # untouched`}
             highlight={[3, 4, 5]}
             badge={<IllustrativeTag />}
           />
-          <p className="mt-3 font-mono text-[11px] text-muted-foreground">Highlighted: the only region a proposal would target.</p>
+          <p className="mt-3 font-mono text-[11px] text-muted-foreground">
+            Highlighted: the only region a proposal would target.
+          </p>
         </Reveal>
       </section>
     </>

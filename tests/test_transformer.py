@@ -403,7 +403,8 @@ class TestTransformSourceEdgeCases:
         assert prop.is_safe is True
         assert prop.hazards == []
         assert prop.verified is True
-        assert "Verified:" in prop.verification_notes
+        assert "Static checks passed" in prop.verification_notes
+        assert "runtime equivalence was not evaluated" in prop.verification_notes
 
     def test_blocked_proposal_fields(self):
         """Test that blocked proposals have correct fields."""
@@ -435,6 +436,115 @@ class TestTransformSourceAnalysisResult:
         assert result.safe_proposals[0].is_safe is True
         assert result.safe_proposals[0].verified is True
         assert result.blocked_proposals[0].is_safe is False
+
+
+class TestSourcePreservation:
+    """Regression tests for surgical source edits."""
+
+    def test_crlf_comments_and_final_newline_are_preserved(self):
+        source = (
+            "# before\r\n"
+            "result = []\r\n"
+            "for x in items:\r\n"
+            "    result.append(x * 2)\r\n"
+            "# after\r\n"
+        )
+        result = CodeTransformer().transform_source(source)
+
+        assert result.transformed_source == (
+            "# before\r\n"
+            "result = [x * 2 for x in items]\r\n"
+            "# after\r\n"
+        )
+        assert result.transformed_source.endswith("\r\n")
+        assert result.proposals[0].verified is True
+
+    def test_missing_final_newline_is_preserved(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        result = CodeTransformer().transform_source(source)
+
+        assert result.transformed_source == "result = [x * 2 for x in items]"
+        assert not result.transformed_source.endswith("\n")
+
+    def test_comment_inside_replaced_range_blocks_the_change(self):
+        source = (
+            "result = []\n"
+            "for x in items:\n"
+            "    # Keep this explanation next to the append.\n"
+            "    result.append(x)\n"
+        )
+        result = CodeTransformer().transform_source(source)
+
+        assert result.transformed_source == source
+        proposal = result.proposals[0]
+        assert proposal.is_safe is True
+        assert proposal.verified is False
+        assert "comment" in proposal.verification_notes.lower()
+
+    def test_overlapping_candidates_are_not_both_marked_applied(self):
+        source = (
+            "result = []\n"
+            "for x in items:\n"
+            "    if x in [1, 2, 3]:\n"
+            "        result.append(x)\n"
+        )
+        result = CodeTransformer().transform_source(source)
+
+        assert [proposal.rule_id for proposal in result.safe_proposals] == [
+            RuleID.LOOP_TO_COMP
+        ]
+        assert "{1, 2, 3}" not in result.transformed_source
+        assert "[1, 2, 3]" in result.transformed_source
+        list_proposal = next(
+            proposal
+            for proposal in result.proposals
+            if proposal.rule_id == RuleID.LIST_TO_SET_IN
+        )
+        assert list_proposal.verified is False
+        assert "overlap" in list_proposal.verification_notes.lower()
+
+    def test_identity_rewrite_replaces_only_the_comparison(self, monkeypatch):
+        transformer = CodeTransformer()
+        monkeypatch.setattr(
+            transformer.safety_analyzer,
+            "check_candidate",
+            lambda _candidate: [],
+        )
+        source = "result = value == None\nreturn_value = value != False\n"
+        result = transformer.transform_source(source)
+
+        assert "result = value is None" in result.transformed_source
+        assert "return_value = value is not False" in result.transformed_source
+        assert result.transformed_source.count("\n") == 2
+
+    def test_list_to_set_preserves_braces_inside_strings(self):
+        source = 'if value in ["}", "a", "b"]:\n    pass\n'
+        result = CodeTransformer().transform_source(source)
+
+        assert "value in {" in result.transformed_source
+        parsed = ast.parse(result.transformed_source)
+        compare = parsed.body[0].test
+        assert isinstance(compare, ast.Compare)
+        assert ast.literal_eval(compare.comparators[0]) == {"}", "a", "b"}
+
+    def test_dict_comp_preserves_the_value_expression(self):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v * 2\n"
+        result = CodeTransformer().transform_source(source)
+
+        assert "d = {k: v * 2 for k, v in items}" in result.transformed_source
+        assert result.proposals[0].verified is True
+
+    def test_dict_literal_default_does_not_crash(self):
+        source = (
+            "if key in d:\n"
+            "    val = d[key]\n"
+            "else:\n"
+            "    val = {'a': 1}\n"
+        )
+        result = CodeTransformer().transform_source(source)
+
+        assert "val = d.get(key, {'a': 1})" in result.transformed_source
+        assert result.proposals[0].verified is True
 
 
 class TestIntegrationWithRuntime:

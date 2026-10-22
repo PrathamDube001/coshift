@@ -78,10 +78,11 @@ describe("playground API boundary", () => {
     );
     expect(result.proposedCode).toBe("result = [x * 2 for x in items]\n");
     expect(result.diff).toBeNull();
-    expect(result.summary).toContain("1 proposed transformation");
+    expect(result.outcome).toBe("proposed");
+    expect(result.summary).toContain("1 transformation applied");
     expect(result.findings).toEqual([
       expect.objectContaining({
-        kind: "passed",
+        kind: "applied",
         line: 1,
         ruleId: "LOOP_TO_COMP",
       }),
@@ -108,5 +109,131 @@ describe("playground API boundary", () => {
 
     fetchMock.mockResolvedValueOnce(jsonResponse({ transformed_code: "x = 1" }));
     await expect(analyzePlaygroundSource(SOURCE)).rejects.toThrow("missing its diff");
+  });
+
+  it("maps HTTP failures to distinct user-visible reasons", async () => {
+    vi.stubEnv("VITE_KIMIKO_ANALYSIS_URL", "http://engine.test/api/analyze");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ detail: "Source is too large." }, 413))
+      .mockResolvedValueOnce(jsonResponse({ detail: "Unknown rule." }, 422))
+      .mockResolvedValueOnce(jsonResponse({ detail: "Backend unavailable." }, 503));
+    vi.stubGlobal("fetch", fetchMock);
+    const { analyzePlaygroundSource } = await loadApi();
+
+    await expect(analyzePlaygroundSource(SOURCE)).rejects.toMatchObject({
+      reason: "too-large",
+      status: 413,
+      message: "Source is too large.",
+    });
+    await expect(analyzePlaygroundSource(SOURCE)).rejects.toMatchObject({
+      reason: "invalid-request",
+      status: 422,
+    });
+    await expect(analyzePlaygroundSource(SOURCE)).rejects.toMatchObject({
+      reason: "unavailable",
+      status: 503,
+    });
+  });
+
+  it("reports a fetch failure as backend unavailable", async () => {
+    vi.stubEnv("VITE_KIMIKO_ANALYSIS_URL", "http://engine.test/api/analyze");
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("network down")));
+    const { analyzePlaygroundSource } = await loadApi();
+
+    await expect(analyzePlaygroundSource(SOURCE)).rejects.toMatchObject({
+      reason: "unavailable",
+      status: null,
+    });
+  });
+
+  it("distinguishes blocked results from no-op results", async () => {
+    vi.stubEnv("VITE_KIMIKO_ANALYSIS_URL", "http://engine.test/api/analyze");
+    const blockedResponse = {
+      transformed_code: SOURCE.content,
+      diff: "",
+      applied: [],
+      blocked: [
+        {
+          rule: "LOOP_TO_COMP",
+          line: 1,
+          hazard: "SCOPE_LEAK",
+          description: "The loop variable is used after the loop.",
+        },
+      ],
+    };
+    const emptyResponse = {
+      transformed_code: SOURCE.content,
+      diff: "",
+      applied: [],
+      blocked: [],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(blockedResponse))
+        .mockResolvedValueOnce(jsonResponse(emptyResponse)),
+    );
+    const { analyzePlaygroundSource } = await loadApi();
+
+    const blocked = await analyzePlaygroundSource(SOURCE);
+    expect(blocked.outcome).toBe("blocked");
+    expect(blocked.proposedCode).toBeNull();
+    expect(blocked.summary).toContain("blocked candidate");
+
+    const empty = await analyzePlaygroundSource(SOURCE);
+    expect(empty.outcome).toBe("none");
+    expect(empty.proposedCode).toBeNull();
+    expect(empty.findings).toEqual([]);
+  });
+
+  it("rejects responses whose applied list does not match the source change", async () => {
+    vi.stubEnv("VITE_KIMIKO_ANALYSIS_URL", "http://engine.test/api/analyze");
+    const applied = [
+      {
+        rule: "LOOP_TO_COMP",
+        line: 1,
+        description: "Convert a loop.",
+      },
+    ];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          transformed_code: SOURCE.content,
+          diff: "",
+          applied,
+          blocked: [],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          transformed_code: "result = [x for x in items]\n",
+          diff: "",
+          applied: [],
+          blocked: [],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          transformed_code: "result = [x for x in items]\n",
+          diff: "",
+          applied,
+          blocked: [],
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const { analyzePlaygroundSource } = await loadApi();
+
+    await expect(analyzePlaygroundSource(SOURCE)).rejects.toThrow(
+      "reported applied transformations but returned unchanged source",
+    );
+    await expect(analyzePlaygroundSource(SOURCE)).rejects.toThrow(
+      "returned changed source without identifying the applied transformation",
+    );
+    await expect(analyzePlaygroundSource(SOURCE)).rejects.toThrow(
+      "returned changed source without a corresponding diff",
+    );
   });
 });

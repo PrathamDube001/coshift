@@ -5,7 +5,7 @@ for candidate optimization patterns.
 """
 
 import ast
-from kimiko.models import CandidatePattern, SafetyHazard
+from kimiko.models import CandidatePattern, RuleID, SafetyHazard
 
 
 class SafetyAnalyzer:
@@ -168,20 +168,27 @@ class SafetyAnalyzer:
         else:
             return []
 
-        # SCOPE_LEAK: Check if loop_var is used after the loop
-        if loop_var:
-            if self._is_name_used_in_stmts(loop_var, following_stmts):
+        # SCOPE_LEAK: Check every loop-bound name, including both dict-comp
+        # key/value targets, for use after the loop.
+        loop_vars: tuple[str, ...]
+        if candidate.rule_id == RuleID.DICT_COMP:
+            raw_loop_vars = metadata.get("loop_vars", (None, None))
+            loop_vars = tuple(name for name in raw_loop_vars if name)
+        else:
+            loop_vars = (loop_var,) if loop_var else ()
+
+        for loop_name in loop_vars:
+            if self._is_name_used_in_stmts(loop_name, following_stmts):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is used after the loop; comprehension would not leak it",
+                    description=f"Loop variable '{loop_name}' is used after the loop; comprehension would not leak it",
                     lineno=candidate.lineno,
                 ))
-            # Also check if nested inside another loop that reads loop_var
             enclosing_scope = metadata.get("enclosing_scope_node")
-            if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_var):
+            if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_name):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is read by outer loop; comprehension would change scope",
+                    description=f"Loop variable '{loop_name}' is read by outer loop; comprehension would change scope",
                     lineno=candidate.lineno,
                 ))
 
@@ -230,6 +237,16 @@ class SafetyAnalyzer:
         following_stmts = metadata.get("following_stmts", [])
         enclosing_scope = metadata.get("enclosing_scope_node")
         target_var = candidate.target_variable
+
+        if metadata.get("is_async", False):
+            hazards.append(SafetyHazard(
+                hazard_type="ASYNC_ANY_ALL_UNSUPPORTED",
+                description=(
+                    "any()/all() require a synchronous iterable and cannot consume "
+                    "an async for-loop; this candidate is not transformed."
+                ),
+                lineno=candidate.lineno,
+            ))
 
         # SCOPE_LEAK: Check if loop_var is used after the loop
         if loop_var:
@@ -286,13 +303,22 @@ class SafetyAnalyzer:
         return hazards
 
     def _check_identity_compare_safety(self, candidate: CandidatePattern) -> list[SafetyHazard]:
-        """Check safety of identity compare transformation.
-        
-        This is inherently safe in Python (PEP 8 mandates `is None`),
-        but we still do a sanity check.
+        """Block identity rewrites without type information.
+
+        ``x == None`` calls ``x.__eq__``; ``x is None`` does not. A user-defined
+        class can therefore make the two comparisons observably different. The
+        analyzer can still report the candidate, but Kimiko must not apply it.
         """
-        # Identity compare is always safe (PEP 8: `is None`, `is not None`, etc.)
-        return []
+        return [
+            SafetyHazard(
+                hazard_type="TYPE_DEPENDENT_COMPARISON",
+                description=(
+                    "Equality and identity comparisons can call different methods "
+                    "for user-defined objects; no type information proves equivalence."
+                ),
+                lineno=candidate.lineno,
+            )
+        ]
 
     # Helper methods
 
@@ -402,15 +428,16 @@ class SafetyAnalyzer:
         # Safe: ast.Constant (int, float, str, bytes, bool, None, Ellipsis)
         if isinstance(node, ast.Constant):
             return True
-        # Safe: empty containers of constants
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
-            if not node.elts and not (isinstance(node, ast.Dict) and (node.keys or node.values)):
-                return True
-            if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-                return all(self._is_safe_default(e) for e in node.elts)
-            if isinstance(node, ast.Dict):
-                return all(self._is_safe_default(k) for k in node.keys if k is not None) and \
-                       all(self._is_safe_default(v) for v in node.values)
+        # Safe: containers of constants. Dict keys are checked separately because
+        # a Dict AST has no ``elts`` attribute.
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return all(self._is_safe_default(element) for element in node.elts)
+        if isinstance(node, ast.Dict):
+            return all(
+                self._is_safe_default(key)
+                for key in node.keys
+                if key is not None
+            ) and all(self._is_safe_default(value) for value in node.values)
         # Safe: simple name load (variable reference)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             return True
@@ -432,7 +459,3 @@ class SafetyAnalyzer:
         if isinstance(node, ast.Tuple):
             return all(self._is_hashable_constant(e) for e in node.elts)
         return False
-
-
-# Import RuleID at module level for use in methods
-from kimiko.models import RuleID

@@ -1,4 +1,9 @@
-import type { PlaygroundAnalysisResult, PlaygroundFinding, PlaygroundSource } from "./types";
+import type {
+  PlaygroundAnalysisErrorReason,
+  PlaygroundAnalysisResult,
+  PlaygroundFinding,
+  PlaygroundSource,
+} from "./types";
 
 /**
  * Frontend/backend boundary for the Playground.
@@ -25,17 +30,34 @@ const configuredEndpoint = (() => {
 })();
 
 export class PlaygroundAnalysisError extends Error {
-  constructor(message: string) {
+  readonly reason: PlaygroundAnalysisErrorReason;
+  readonly status: number | null;
+
+  constructor(
+    message: string,
+    options: { reason?: PlaygroundAnalysisErrorReason; status?: number | null } = {},
+  ) {
     super(message);
     this.name = "PlaygroundAnalysisError";
+    this.reason = options.reason ?? "request";
+    this.status = options.status ?? null;
   }
 }
 
 export class BackendNotConnectedError extends PlaygroundAnalysisError {
   constructor() {
-    super("The Kimiko analysis backend is not connected.");
+    super("The Kimiko analysis backend is not connected.", { reason: "unavailable" });
     this.name = "BackendNotConnectedError";
   }
+}
+
+function reasonForStatus(status: number): PlaygroundAnalysisErrorReason {
+  if (status === 400) return "syntax";
+  if (status === 413) return "too-large";
+  if (status === 422) return "invalid-request";
+  if (status === 502 || status === 503 || status === 504) return "unavailable";
+  if (status >= 500) return "server";
+  return "request";
 }
 
 export function isAnalysisBackendConfigured(): boolean {
@@ -111,12 +133,32 @@ function parseAnalysisResponse(value: unknown, source: PlaygroundSource): Playgr
   const applied = appliedRaw.map((entry, index) => parseEngineEntry(entry, index, "applied"));
   const blocked = blockedRaw.map((entry, index) => parseEngineEntry(entry, index, "blocked"));
 
+  const changed = transformedCode !== source.content;
+  if (applied.length > 0 && !changed) {
+    throw new PlaygroundAnalysisError(
+      "The engine reported applied transformations but returned unchanged source.",
+      { reason: "server" },
+    );
+  }
+  if (applied.length === 0 && changed) {
+    throw new PlaygroundAnalysisError(
+      "The engine returned changed source without identifying the applied transformation.",
+      { reason: "server" },
+    );
+  }
+  if (changed && rawDiff.trim().length === 0) {
+    throw new PlaygroundAnalysisError(
+      "The engine returned changed source without a corresponding diff.",
+      { reason: "server" },
+    );
+  }
+
   const findings: PlaygroundFinding[] = [];
   for (const entry of applied) {
     findings.push({
-      kind: "passed",
+      kind: "applied",
       title: entry.description,
-      detail: `Returned by the ${entry.rule} rule in the engine's proposed output. Review the safety result before use.`,
+      detail: `The ${entry.rule} rule changed the proposed output. This is an application result, not a verification or equivalence claim.`,
       line: entry.line,
       ruleId: entry.rule,
     });
@@ -131,14 +173,14 @@ function parseAnalysisResponse(value: unknown, source: PlaygroundSource): Playgr
     });
   }
 
-  const hasAppliedOutput = applied.length > 0 && transformedCode.length > 0;
+  const outcome = applied.length > 0 ? "proposed" : blocked.length > 0 ? "blocked" : "none";
   const summary =
     applied.length > 0
-      ? `${applied.length} proposed transformation${applied.length === 1 ? "" : "s"} returned for review${
+      ? `${applied.length} transformation${applied.length === 1 ? "" : "s"} applied to the proposed output${
           blocked.length > 0
             ? `, with ${blocked.length} blocked candidate${blocked.length === 1 ? "" : "s"}`
             : ""
-        }.`
+        }. Review the diff and findings before use.`
       : blocked.length > 0
         ? `No transformation was applied. The engine returned ${blocked.length} blocked candidate${
             blocked.length === 1 ? "" : "s"
@@ -146,13 +188,14 @@ function parseAnalysisResponse(value: unknown, source: PlaygroundSource): Playgr
         : "The engine returned no applicable transformations and no blocked candidates. This is not a blanket verification claim.";
 
   return {
-    proposedCode: hasAppliedOutput && transformedCode !== source.content ? transformedCode : null,
+    proposedCode: changed ? transformedCode : null,
     findings,
     // The diff is derived in the workspace from the actual source and engine
     // output. The engine's unified diff string is validated above but not
     // rendered directly, so the UI keeps consistent line-number semantics.
     diff: null,
     summary,
+    outcome,
   };
 }
 
@@ -196,6 +239,7 @@ export async function analyzePlaygroundSource(
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new PlaygroundAnalysisError(
       "The analysis service could not be reached. Check the connection and try again.",
+      { reason: "unavailable" },
     );
   }
 
@@ -203,6 +247,7 @@ export async function analyzePlaygroundSource(
     const detail = await errorDetail(response);
     throw new PlaygroundAnalysisError(
       detail ?? `The analysis service returned HTTP ${response.status}.`,
+      { reason: reasonForStatus(response.status), status: response.status },
     );
   }
 
@@ -210,8 +255,21 @@ export async function analyzePlaygroundSource(
   try {
     payload = await response.json();
   } catch {
-    throw new PlaygroundAnalysisError("The analysis service did not return valid JSON.");
+    throw new PlaygroundAnalysisError("The analysis service did not return valid JSON.", {
+      reason: "server",
+      status: response.status,
+    });
   }
 
-  return parseAnalysisResponse(payload, source);
+  try {
+    return parseAnalysisResponse(payload, source);
+  } catch (error) {
+    if (error instanceof PlaygroundAnalysisError) {
+      throw new PlaygroundAnalysisError(error.message, {
+        reason: error.reason === "request" ? "server" : error.reason,
+        status: response.status,
+      });
+    }
+    throw error;
+  }
 }

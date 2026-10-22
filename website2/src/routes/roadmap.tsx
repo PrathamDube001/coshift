@@ -7,7 +7,11 @@ export const Route = createFileRoute("/roadmap")({
   head: () => ({
     meta: [
       { title: "Roadmap — Kimiko" },
-      { name: "description", content: "Kimiko's intended direction: stronger safety tests, more patterns, better explanations and review workflows." },
+      {
+        name: "description",
+        content:
+          "Kimiko's intended direction: stronger safety tests, more patterns, better explanations and review workflows.",
+      },
       { property: "og:title", content: "Roadmap — Kimiko" },
       { property: "og:description", content: "A careful path toward safer refactoring." },
     ],
@@ -17,12 +21,36 @@ export const Route = createFileRoute("/roadmap")({
 
 type Status = "Current" | "In progress" | "Planned";
 const ITEMS: { s: Status; t: string; d: string }[] = [
-  { s: "Current", t: "AST analysis & guardrails", d: "Parse-first analysis with SCOPE_LEAK, SELF_REFERENCE and SIDE_EFFECT_HAZARD checks for the list-append pattern." },
-  { s: "Planned", t: "Strengthen safety tests", d: "Broaden test coverage around each guardrail and its edge cases." },
-  { s: "Planned", t: "Expand supported patterns", d: "Carefully add more Python transformation patterns, one verified rule at a time." },
-  { s: "Planned", t: "Improve explanations", d: "Clearer reasoning for why a change was proposed — or declined." },
-  { s: "Planned", t: "Equivalence & regression suites", d: "Larger test suites comparing behavior before and after transformations." },
-  { s: "Planned", t: "Developer review workflows", d: "Better tooling for inspecting, accepting and rejecting proposals." },
+  {
+    s: "Current",
+    t: "AST analysis & guardrails",
+    d: "Parse-first analysis with SCOPE_LEAK, SELF_REFERENCE and SIDE_EFFECT_HAZARD checks for the list-append pattern.",
+  },
+  {
+    s: "Planned",
+    t: "Strengthen safety tests",
+    d: "Broaden test coverage around each guardrail and its edge cases.",
+  },
+  {
+    s: "Planned",
+    t: "Expand supported patterns",
+    d: "Carefully add more Python transformation patterns, one tested rule at a time.",
+  },
+  {
+    s: "Planned",
+    t: "Improve explanations",
+    d: "Clearer reasoning for why a change was proposed — or declined.",
+  },
+  {
+    s: "Planned",
+    t: "Behavioral regression suites",
+    d: "Larger test suites that execute representative fixed samples before and after transformations.",
+  },
+  {
+    s: "Planned",
+    t: "Developer review workflows",
+    d: "Better tooling for inspecting, accepting and rejecting proposals.",
+  },
   { s: "Planned", t: "Additional languages", d: "Explore support beyond Python in the future." },
 ];
 
@@ -43,7 +71,15 @@ function Roadmap() {
       >
         <div className="mt-8 flex flex-wrap gap-2">
           {(["Current", "In progress", "Planned"] as Status[]).map((s) => (
-            <span key={s} className={cn("rounded-sm border px-2 py-1 font-mono text-[10px] uppercase tracking-wider", TONE[s])}>{s}</span>
+            <span
+              key={s}
+              className={cn(
+                "rounded-sm border px-2 py-1 font-mono text-[10px] uppercase tracking-wider",
+                TONE[s],
+              )}
+            >
+              {s}
+            </span>
           ))}
         </div>
       </PageHero>
@@ -65,14 +101,28 @@ function Roadmap() {
               viewport={{ once: true, margin: "-40px" }}
               transition={{ duration: 0.5, delay: 0.05 * i }}
             >
-              <span className={cn("absolute left-0 top-1.5 h-[15px] w-[15px] rounded-full border-2 bg-background", it.s === "Current" ? "border-primary shadow-glow" : "border-border-strong")} />
-              <span className={cn("rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider", TONE[it.s])}>{it.s}</span>
+              <span
+                className={cn(
+                  "absolute left-0 top-1.5 h-[15px] w-[15px] rounded-full border-2 bg-background",
+                  it.s === "Current" ? "border-primary shadow-glow" : "border-border-strong",
+                )}
+              />
+              <span
+                className={cn(
+                  "rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider",
+                  TONE[it.s],
+                )}
+              >
+                {it.s}
+              </span>
               <h3 className="mt-3 text-lg font-medium">{it.t}</h3>
               <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">{it.d}</p>
             </motion.li>
           ))}
         </ol>
-        <p className="mt-16 font-mono text-[11px] text-muted-foreground">No release dates are committed. Planned items describe intended direction only.</p>
+        <p className="mt-16 font-mono text-[11px] text-muted-foreground">
+          No release dates are committed. Planned items describe intended direction only.
+        </p>
       </section>
     </>
   );

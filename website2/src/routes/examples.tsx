@@ -9,12 +9,12 @@ export const Route = createFileRoute("/examples")({
       {
         name: "description",
         content:
-          "Upload a local Python file to inspect the Kimiko analysis workflow and review proposed transformations before applying anything.",
+          "Choose a local Python file, send it to the connected Kimiko backend for analysis, and review the returned proposal, findings, and diff before copying anything.",
       },
       { property: "og:title", content: "Playground — Kimiko" },
       {
         property: "og:description",
-        content: "A local workspace for reviewing Kimiko's Python analysis and proposed changes.",
+        content: "A review workspace for the actual analysis results returned by Kimiko's backend.",
       },
     ],
   }),

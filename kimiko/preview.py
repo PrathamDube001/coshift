@@ -1,7 +1,8 @@
 """Code preview module.
 
-This module renders diffs and human-readable explanations for verified
-optimization proposals.
+This module renders diffs and human-readable explanations for proposals that
+passed safety and static structural checks. It does not claim runtime or formal
+semantic equivalence.
 """
 
 import difflib
@@ -55,13 +56,13 @@ class PreviewGenerator:
 
         # Determine status badge
         if proposal.is_safe and proposal.verified:
-            status = "SAFE & VERIFIED"
+            status = "SAFE + STATIC CHECKS"
             status_color = self.GREEN
         elif not proposal.is_safe:
             status = "BLOCKED (UNSAFE)"
             status_color = self.RED
         else:  # is_safe and not verified
-            status = "ROLLED BACK (UNVERIFIED)"
+            status = "ROLLED BACK (STATIC CHECK FAILED)"
             status_color = self.YELLOW
 
         badge = self._colorize(f"[{status}]", status_color, color)
@@ -85,7 +86,7 @@ class PreviewGenerator:
             lines.append(trans_label)
             lines.append(self._indent(proposal.transformed_code, "  "))
             lines.append("")
-            lines.append(f"Verification: {proposal.verification_notes}")
+            lines.append(f"Static checks: {proposal.verification_notes}")
 
         elif not proposal.is_safe:
             # Blocked (unsafe)
@@ -130,15 +131,17 @@ class PreviewGenerator:
 
         summary = (
             f"Total candidates: {total}, "
-            f"Safe & Verified: {safe_verified}, "
+            f"Safe + Static Checks: {safe_verified}, "
             f"Blocked/Unverified: {blocked_count}"
         )
         lines.append(summary)
         lines.append("")
 
-        # Safe & verified proposals
+        # Safe proposals that passed static structural checks
         if result.safe_proposals:
-            section_title = self._colorize("--- Safe & Verified Proposals ---", self.GREEN, color)
+            section_title = self._colorize(
+                "--- Safe + Static-Check Proposals ---", self.GREEN, color
+            )
             lines.append(section_title)
             lines.append("")
             for proposal in result.safe_proposals:
@@ -201,12 +204,14 @@ class PreviewGenerator:
                 "transformed_code": proposal.transformed_code,
                 "is_safe": proposal.is_safe,
                 "verified": proposal.verified,
+                "verification_scope": "static-structural-only",
                 "verification_notes": proposal.verification_notes,
                 "hazards": hazards_data,
             })
 
         report = {
             "file_path": result.file_path,
+            "verification_scope": "static-structural-only",
             "has_changes": bool(result.safe_proposals and result.original_source != result.transformed_source),
             "summary": {
                 "total_candidates": len(result.proposals),

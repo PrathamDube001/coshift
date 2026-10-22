@@ -1,6 +1,5 @@
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   CircleHelp,
   FileSearch,
@@ -18,6 +17,7 @@ import { UnifiedDiffView } from "@/components/playground/DiffView";
 import { EmptyState, playgroundPanelClass, Spinner } from "@/components/playground/PlaygroundUi";
 import { AnalysisPipeline, SafetyMetrics } from "@/components/playground/SidePanels";
 import type {
+  PlaygroundAnalysisErrorReason,
   PlaygroundAnalysisState,
   PlaygroundDiffLine,
   PlaygroundFinding,
@@ -35,6 +35,19 @@ const TABS: ReadonlyArray<{ id: PlaygroundTabId; label: string }> = [
   { id: "findings", label: "Findings" },
 ];
 
+const ERROR_TITLES: Record<PlaygroundAnalysisErrorReason, string> = {
+  syntax: "Invalid Python syntax",
+  "too-large": "Source exceeds analysis limits",
+  "invalid-request": "Analysis request rejected",
+  unavailable: "Backend unavailable",
+  server: "Analysis service error",
+  request: "Analysis failed",
+};
+
+function isRetryable(reason: PlaygroundAnalysisErrorReason): boolean {
+  return reason === "unavailable" || reason === "server" || reason === "request";
+}
+
 const FINDING_META: Record<
   PlaygroundFindingKind,
   { icon: typeof AlertTriangle; label: string; text: string; border: string; background: string }
@@ -46,12 +59,12 @@ const FINDING_META: Record<
     border: "border-destructive/25",
     background: "bg-destructive/[0.06]",
   },
-  passed: {
-    icon: CheckCircle2,
-    label: "Passed check",
-    text: "text-success",
-    border: "border-success/25",
-    background: "bg-success/[0.05]",
+  applied: {
+    icon: Sparkles,
+    label: "Applied in output",
+    text: "text-accent-foreground",
+    border: "border-primary/30",
+    background: "bg-accent/50",
   },
   unsupported: {
     icon: CircleHelp,
@@ -103,7 +116,7 @@ function AnalysisTab({
 
   if (!source) {
     content = (
-      <EmptyState icon={Upload} title="Upload a Python file">
+      <EmptyState icon={Upload} title="Choose a Python file">
         The playground has not received source code. Nothing has been analyzed, and no proposal or
         safety result exists.
       </EmptyState>
@@ -121,14 +134,26 @@ function AnalysisTab({
   } else if (analysis.status === "ready") {
     const result = analysis.result;
     const proposed = result.proposedCode !== null && result.proposedCode.length > 0;
+    const ReadyIcon =
+      result.outcome === "proposed"
+        ? Sparkles
+        : result.outcome === "blocked"
+          ? ShieldCheck
+          : FileSearch;
+    const readyTitle =
+      result.outcome === "proposed"
+        ? "Proposal returned"
+        : result.outcome === "blocked"
+          ? "Transformations blocked"
+          : "No transformation returned";
     content = (
       <div className="space-y-3">
         <div className="flex items-start gap-3">
           <span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-md border border-primary/25 bg-accent text-accent-foreground">
-            <CheckCircle2 aria-hidden="true" className="h-4 w-4" />
+            <ReadyIcon aria-hidden="true" className="h-4 w-4" />
           </span>
           <div className="min-w-0">
-            <p className="text-sm font-medium">Analysis returned</p>
+            <p className="text-sm font-medium">{readyTitle}</p>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {result.summary ??
                 "The service returned a result. Review the Diff, Safety, and Findings views before using anything."}
@@ -172,10 +197,17 @@ function AnalysisTab({
     content = (
       <EmptyState
         icon={AlertTriangle}
-        title="Analysis failed"
-        action={<AnalyzeButton onAnalyze={onAnalyze}>Try analysis again</AnalyzeButton>}
+        title={ERROR_TITLES[analysis.reason]}
+        {...(isRetryable(analysis.reason)
+          ? { action: <AnalyzeButton onAnalyze={onAnalyze}>Try analysis again</AnalyzeButton> }
+          : {})}
       >
         {analysis.message}
+        {analysis.reason === "syntax"
+          ? " Correct the Python source and choose the file again."
+          : analysis.reason === "too-large"
+            ? " Choose a smaller .py file."
+            : null}
       </EmptyState>
     );
   } else {
@@ -231,7 +263,7 @@ function DiffTab({
   if (!source) {
     return (
       <EmptyState icon={FileSearch} title="No source loaded">
-        Upload a Python file before a comparison can be made.
+        Choose a Python file before a comparison can be made.
       </EmptyState>
     );
   }
@@ -262,8 +294,13 @@ function DiffTab({
 
   if (analysis.status === "ready" && (proposedCode === null || proposedCode.length === 0)) {
     return (
-      <EmptyState icon={GitCompareArrows} title="No proposed change">
-        The analysis returned no proposed code, so there is no diff to display.
+      <EmptyState
+        icon={GitCompareArrows}
+        title={analysis.result.outcome === "blocked" ? "No applied changes" : "No proposed change"}
+      >
+        {analysis.result.outcome === "blocked"
+          ? "The engine blocked every candidate it considered, so the proposed output is unchanged."
+          : "The analysis returned no proposed code, so there is no diff to display."}
       </EmptyState>
     );
   }
@@ -334,8 +371,8 @@ function SafetyCategory({
           <h4 className={cn("font-mono text-[10px] uppercase tracking-[0.12em]", meta.text)}>
             {kind === "hazard"
               ? "Detected hazards"
-              : kind === "passed"
-                ? "Passed checks"
+              : kind === "applied"
+                ? "Applied in output"
                 : kind === "unsupported"
                   ? "Unsupported cases"
                   : "Information"}
@@ -384,9 +421,9 @@ function SafetyTab({
       <SafetyMetrics counts={counts} analysis={analysis} />
 
       {!ready ? (
-        <EmptyState icon={ShieldCheck} title="No safety checks have run">
-          Hazard detection, passed checks, and unsupported cases will appear separately only after
-          analysis returns. Nothing is marked as passed by default.
+        <EmptyState icon={ShieldCheck} title="No safety results have run">
+          Hazards and applied transformations appear only after the engine returns. This interface
+          never reports a passing check that the backend did not return.
         </EmptyState>
       ) : findings.length === 0 ? (
         <EmptyState icon={ShieldCheck} title="No findings returned">
@@ -397,12 +434,12 @@ function SafetyTab({
         <>
           <p className="flex items-start gap-2 rounded-md border border-border bg-background/35 px-3 py-2 text-[10px] leading-relaxed text-muted-foreground">
             <Info aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
-            Categories are kept separate: a hazard was detected, a passed check was reported as
-            satisfied, and an unsupported case was not evaluated. The latter is never counted as a
-            pass.
+            Categories are kept separate: a hazard was detected, or a rule actually changed the
+            proposed output. An applied entry is not a verification claim, and unsupported cases are
+            not counted as successes.
           </p>
           <div className="grid gap-2 sm:grid-cols-3">
-            {(["hazard", "passed", "unsupported"] as const).map((kind) => (
+            {(["hazard", "applied", "unsupported"] as const).map((kind) => (
               <SafetyCategory
                 key={kind}
                 kind={kind}
@@ -432,7 +469,8 @@ function FindingsTab({ analysis }: { analysis: PlaygroundAnalysisState }) {
   if (findings.length === 0) {
     return (
       <EmptyState icon={FileSearch} title="No findings returned">
-        The findings list is empty. No passing checks are assumed from an empty response.
+        The findings list is empty. No passing checks or successful transformations are assumed from
+        an empty response.
       </EmptyState>
     );
   }
@@ -456,7 +494,7 @@ function inspectorStatusText(analysis: PlaygroundAnalysisState): string {
   if (analysis.status === "ready") return "Analysis returned";
   if (analysis.status === "analyzing") return "Analysis in progress";
   if (analysis.status === "not-connected") return "Backend not connected";
-  if (analysis.status === "error") return "Analysis failed";
+  if (analysis.status === "error") return ERROR_TITLES[analysis.reason];
   return "Waiting for analysis";
 }
 

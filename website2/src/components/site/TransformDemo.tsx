@@ -12,7 +12,10 @@ export const AFTER = `result = [item * 2 for item in items]`;
 const STAGES = [
   { key: "PARSE", log: "Parsing source into AST… Module → Assign, For" },
   { key: "ANALYZE", log: "Matched pattern: list-append loop on `result`" },
-  { key: "VALIDATE", log: "Evaluating guardrails: SCOPE_LEAK · SELF_REFERENCE · SIDE_EFFECT_HAZARD" },
+  {
+    key: "VALIDATE",
+    log: "Evaluating guardrails: SCOPE_LEAK · SELF_REFERENCE · SIDE_EFFECT_HAZARD",
+  },
   { key: "PROPOSE", log: "Proposal ready for review" },
 ] as const;
 
@@ -86,10 +89,22 @@ export function TransformDemo() {
               i <= stage ? "text-foreground" : "text-muted-foreground",
             )}
           >
-            <span className={cn("mr-1.5 inline-block h-1.5 w-1.5 rounded-full", i < stage ? "bg-primary" : i === stage ? "animate-pulse-dot bg-primary" : "bg-border-strong")} />
+            <span
+              className={cn(
+                "mr-1.5 inline-block h-1.5 w-1.5 rounded-full",
+                i < stage
+                  ? "bg-primary"
+                  : i === stage
+                    ? "animate-pulse-dot bg-primary"
+                    : "bg-border-strong",
+              )}
+            />
             {s.key}
             {i === stage && (
-              <motion.span layoutId="stage-bar" className="absolute inset-x-0 bottom-0 h-px bg-primary" />
+              <motion.span
+                layoutId="stage-bar"
+                className="absolute inset-x-0 bottom-0 h-px bg-primary"
+              />
             )}
           </button>
         ))}
@@ -97,7 +112,9 @@ export function TransformDemo() {
 
       <div className="grid md:grid-cols-2">
         <div className="relative border-b border-border py-4 md:border-b-0 md:border-r">
-          <p className="px-4 pb-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">Before</p>
+          <p className="px-4 pb-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+            Before
+          </p>
           <CodeLines code={BEFORE} highlight={HL[stage]} />
           {stage === 0 && !reduce && (
             <motion.div
@@ -110,14 +127,27 @@ export function TransformDemo() {
           )}
         </div>
         <div className="py-4">
-          <p className="px-4 pb-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">Proposed</p>
+          <p className="px-4 pb-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+            Proposed
+          </p>
           <AnimatePresence mode="wait">
             {stage === 3 ? (
-              <motion.div key="after" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5 }}>
+              <motion.div
+                key="after"
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.5 }}
+              >
                 <CodeLines code={AFTER} variant="add" />
               </motion.div>
             ) : stage === 2 ? (
-              <motion.ul key="checks" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="space-y-1.5 px-4 font-mono text-[12px]">
+              <motion.ul
+                key="checks"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="space-y-1.5 px-4 font-mono text-[12px]"
+              >
                 {["SCOPE_LEAK", "SELF_REFERENCE", "SIDE_EFFECT_HAZARD"].map((h, i) => (
                   <motion.li
                     key={h}
@@ -132,7 +162,13 @@ export function TransformDemo() {
                 ))}
               </motion.ul>
             ) : (
-              <motion.p key="wait" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="px-4 font-mono text-[12px] text-syn-com">
+              <motion.p
+                key="wait"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="px-4 font-mono text-[12px] text-syn-com"
+              >
                 # awaiting analysis…
               </motion.p>
             )}

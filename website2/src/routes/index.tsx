@@ -79,7 +79,11 @@ const STEPS = [
 const EXPLORE = [
   { to: "/features", title: "Features", text: "What Kimiko does, and how." },
   { to: "/safety", title: "Safety", text: "Guardrails and the fail-closed design." },
-  { to: "/examples", title: "Playground", text: "Upload Python and inspect the workspace." },
+  {
+    to: "/examples",
+    title: "Playground",
+    text: "Choose a .py file and review results from the backend.",
+  },
   { to: "/roadmap", title: "Roadmap", text: "Where the project is heading." },
 ] as const;
 
@@ -177,20 +181,20 @@ function Home() {
           {[
             {
               icon: Check,
-              label: "Checks met",
-              text: "Proposal shown for review",
+              label: "Applied",
+              text: "Proposal returned for review",
               tone: "text-success",
             },
             {
               icon: AlertTriangle,
-              label: "Needs review",
-              text: "Flagged with an explanation",
+              label: "Blocked",
+              text: "Reason returned; source unchanged",
               tone: "text-warning",
             },
             {
               icon: Ban,
-              label: "Check failed",
-              text: "No transformation proposed",
+              label: "No candidates",
+              text: "No transformation returned",
               tone: "text-destructive",
             },
           ].map((r) => (

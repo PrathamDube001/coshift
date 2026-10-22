@@ -14,8 +14,8 @@ const PIPELINE_STAGES = [
     detail: "Check the applicable rule and its safety guardrails.",
   },
   {
-    title: "Propose safe transformations",
-    detail: "Return code only when the checks justify a proposal.",
+    title: "Propose transformations",
+    detail: "Return changed code only after the safety and static checks agree.",
   },
   {
     title: "Generate diff and safety report",
@@ -120,7 +120,7 @@ export function AnalysisPipeline({
 
 const SAFETY_METRICS = [
   { key: "hazards", label: "Detected hazards", tone: "text-destructive" },
-  { key: "passed", label: "Passed checks", tone: "text-success" },
+  { key: "applied", label: "Applied in output", tone: "text-accent-foreground" },
   { key: "unsupported", label: "Unsupported cases", tone: "text-warning" },
   { key: "total", label: "Total findings", tone: "text-foreground" },
 ] as const;
@@ -164,17 +164,17 @@ export function SafetyMetrics({
         <Info aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0 text-muted-foreground" />
         <p className="text-[10px] leading-relaxed text-muted-foreground">
           {allZero
-            ? "The analysis returned no findings. That does not automatically mean every possible check passed."
+            ? "The analysis returned no findings. That does not automatically mean every possible check succeeded."
             : hasResult
-              ? "Counts reflect the findings returned by the analysis service. A check that did not run is not a pass."
-              : "No analysis has run. Hazard and pass counts are not estimated or simulated."}
+              ? "Counts reflect the findings returned by the analysis service. A check that did not run is not counted as successful."
+              : "No analysis has run. Hazard and applied-transformation counts are not estimated or simulated."}
         </p>
       </div>
 
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 text-[10px] text-muted-foreground">
           <CircleHelp aria-hidden="true" className="h-3 w-3" />
-          Not performed ≠ passed
+          Not performed ≠ successful
         </span>
         <Link
           to="/safety"

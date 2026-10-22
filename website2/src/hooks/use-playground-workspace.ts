@@ -4,6 +4,7 @@ import {
   analyzePlaygroundSource,
   BackendNotConnectedError,
   isAnalysisBackendConfigured,
+  PlaygroundAnalysisError,
 } from "@/lib/playground/api";
 import { computeLineDiff } from "@/lib/playground/diff";
 import { PythonFileError, readPythonFile } from "@/lib/playground/file";
@@ -80,9 +81,8 @@ export function usePlaygroundWorkspace() {
   }, []);
 
   const analyze = useCallback(async () => {
-    if (!source) return;
+    if (!source || requestRef.current) return;
 
-    requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
     setAnalysis({ status: "analyzing" });
@@ -100,8 +100,10 @@ export function usePlaygroundWorkspace() {
       if (error instanceof BackendNotConnectedError) {
         setAnalysis({ status: "not-connected", message: error.message });
       } else {
+        const reason = error instanceof PlaygroundAnalysisError ? error.reason : "request";
         setAnalysis({
           status: "error",
+          reason,
           message:
             error instanceof Error && error.message.trim().length > 0
               ? error.message
@@ -143,11 +145,11 @@ export function usePlaygroundWorkspace() {
 
   const safetyCounts = useMemo<PlaygroundSafetyCounts | null>(() => {
     if (analysis.status !== "ready") return null;
-    const counts: PlaygroundSafetyCounts = { hazards: 0, passed: 0, unsupported: 0, total: 0 };
+    const counts: PlaygroundSafetyCounts = { hazards: 0, applied: 0, unsupported: 0, total: 0 };
     for (const finding of analysis.result.findings) {
       counts.total += 1;
       if (finding.kind === "hazard") counts.hazards += 1;
-      else if (finding.kind === "passed") counts.passed += 1;
+      else if (finding.kind === "applied") counts.applied += 1;
       else if (finding.kind === "unsupported") counts.unsupported += 1;
     }
     return counts;

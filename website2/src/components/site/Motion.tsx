@@ -40,7 +40,9 @@ export function SectionHeading({
   return (
     <Reveal className={align === "center" ? "mx-auto max-w-2xl text-center" : "max-w-2xl"}>
       <p className="eyebrow">{eyebrow}</p>
-      <h2 className="mt-3 text-3xl font-semibold tracking-tight text-balance sm:text-4xl">{title}</h2>
+      <h2 className="mt-3 text-3xl font-semibold tracking-tight text-balance sm:text-4xl">
+        {title}
+      </h2>
       {text && <p className="mt-4 text-base leading-relaxed text-muted-foreground">{text}</p>}
     </Reveal>
   );
@@ -77,7 +79,10 @@ export function PageHero({
         >
           {title}
         </motion.h1>
-        <motion.p className="mt-6 max-w-xl text-lg leading-relaxed text-muted-foreground" {...item(0.2)}>
+        <motion.p
+          className="mt-6 max-w-xl text-lg leading-relaxed text-muted-foreground"
+          {...item(0.2)}
+        >
           {text}
         </motion.p>
         {children && <motion.div {...item(0.32)}>{children}</motion.div>}

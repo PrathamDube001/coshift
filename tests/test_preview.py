@@ -89,7 +89,7 @@ class TestFormatProposalPreview:
 
         output = self.preview.format_proposal_preview(proposal)
 
-        assert "SAFE & VERIFIED" in output
+        assert "SAFE + STATIC CHECKS" in output
         assert "Line 1 [loop_to_comprehension]" in output
         assert "- Original:" in output
         assert "+ Transformed:" in output
@@ -112,7 +112,7 @@ class TestFormatProposalPreview:
 
         output = self.preview.format_proposal_preview(proposal, color=True)
 
-        assert "\033[32m" in output  # Green for SAFE & VERIFIED
+        assert "\033[32m" in output  # Green for SAFE + STATIC CHECKS
         assert "\033[31m" in output  # Red for - Original
         assert "\033[32m" in output  # Green for + Transformed
         assert "\033[0m" in output  # Reset
@@ -181,7 +181,7 @@ class TestFormatProposalPreview:
 
         output = self.preview.format_proposal_preview(proposal)
 
-        assert "ROLLED BACK (UNVERIFIED)" in output
+        assert "ROLLED BACK (STATIC CHECK FAILED)" in output
         assert "Rollback Reason: Verification failed: some reason" in output
 
     def test_rolled_back_unverified_proposal_with_color(self):
@@ -219,8 +219,8 @@ class TestFormatAnalysisReport:
 
         assert "File: test.py" in report
         assert "Total candidates: 1" in report
-        assert "Safe & Verified: 1" in report
-        assert "Safe & Verified Proposals" in report
+        assert "Safe + Static Checks: 1" in report
+        assert "Safe + Static-Check Proposals" in report
         assert "Unified Diff" in report
         assert "--- a/test.py" in report
 
@@ -256,9 +256,9 @@ class TestFormatAnalysisReport:
 
         report = self.preview.format_analysis_report(result)
 
-        assert "Safe & Verified: 1" in report
+        assert "Safe + Static Checks: 1" in report
         assert "Blocked/Unverified: 1" in report
-        assert "Safe & Verified Proposals" in report
+        assert "Safe + Static-Check Proposals" in report
         assert "Blocked / Unverified Proposals" in report
 
     def test_report_zero_candidates(self):
@@ -275,7 +275,7 @@ class TestFormatAnalysisReport:
 
         assert "File: test.py" in report
         assert "Total candidates: 0" in report
-        assert "Safe & Verified: 0" in report
+        assert "Safe + Static Checks: 0" in report
         assert "No changes proposed" in report
 
     def test_report_no_changes_message(self):
@@ -305,6 +305,7 @@ class TestFormatJsonReport:
         data = json.loads(json_str)
 
         assert data["file_path"] == "test.py"
+        assert data["verification_scope"] == "static-structural-only"
         assert data["has_changes"] is True
         assert data["summary"]["total_candidates"] == 1
         assert data["summary"]["safe_verified_count"] == 1
@@ -329,7 +330,8 @@ class TestFormatJsonReport:
         assert "transformed_code" in prop
         assert prop["is_safe"] is True
         assert prop["verified"] is True
-        assert "verification_notes" in prop
+        assert prop["verification_scope"] == "static-structural-only"
+        assert "runtime equivalence was not evaluated" in prop["verification_notes"]
         assert prop["hazards"] == []
 
     def test_json_report_hazards_serialization(self):
@@ -413,7 +415,7 @@ class TestEndToEndIntegration:
         report = preview.format_analysis_report(result)
 
         # Should have one safe, one unsafe
-        assert "Safe & Verified: 1" in report
+        assert "Safe + Static Checks: 1" in report
         assert "Blocked/Unverified: 1" in report
         assert "Unified Diff" in report
         assert "--- a/test.py" in report
@@ -455,4 +457,4 @@ class TestEndToEndIntegration:
         assert "loop_to_comprehension" in report
         assert "dict_get_default" in report
         assert "list_to_set_in" in report
-        assert "Safe & Verified: 3" in report
+        assert "Safe + Static Checks: 3" in report

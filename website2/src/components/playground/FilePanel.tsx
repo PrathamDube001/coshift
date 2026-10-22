@@ -231,7 +231,7 @@ export function FilePanel({
       <div id={detailsId} hidden={!expanded} className="border-t border-border px-3 py-3 sm:px-4">
         <button
           type="button"
-          aria-label="Upload a Python file"
+          aria-label="Choose a Python file"
           aria-describedby={limitId}
           aria-busy={isReading}
           disabled={isReading}

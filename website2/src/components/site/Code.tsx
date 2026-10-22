@@ -3,14 +3,42 @@ import { Check, Copy } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const KW = new Set([
-  "for", "in", "if", "else", "elif", "return", "def", "class", "import", "from", "as",
-  "while", "with", "not", "and", "or", "is", "None", "True", "False", "lambda", "yield",
-  "try", "except", "finally", "global", "nonlocal", "pass", "break", "continue",
+  "for",
+  "in",
+  "if",
+  "else",
+  "elif",
+  "return",
+  "def",
+  "class",
+  "import",
+  "from",
+  "as",
+  "while",
+  "with",
+  "not",
+  "and",
+  "or",
+  "is",
+  "None",
+  "True",
+  "False",
+  "lambda",
+  "yield",
+  "try",
+  "except",
+  "finally",
+  "global",
+  "nonlocal",
+  "pass",
+  "break",
+  "continue",
 ]);
 
 export function highlightLine(line: string) {
   const parts: { t: string; c: string }[] = [];
-  const re = /(#.*$)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][A-Za-z0-9_]*)|(\s+)|(.)/g;
+  const re =
+    /(#.*$)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][A-Za-z0-9_]*)|(\s+)|(.)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(line))) {
     if (m[1]) parts.push({ t: m[1], c: "text-syn-com italic" });
@@ -56,7 +84,10 @@ export function CodeLines({
             <span className="mr-4 w-5 shrink-0 select-none text-right text-syn-com">
               {variant === "add" ? "+" : variant === "remove" ? "−" : i + 1}
             </span>
-            <span className="whitespace-pre">{highlightLine(l) }{l === "" ? " " : null}</span>
+            <span className="whitespace-pre">
+              {highlightLine(l)}
+              {l === "" ? " " : null}
+            </span>
           </div>
         ))}
       </code>

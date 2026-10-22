@@ -918,12 +918,13 @@ for x in found:
 class TestSafetyIdentityCompare:
     """Safety tests for IDENTITY_COMPARE rule."""
 
-    def test_identity_compare_always_safe(self):
-        """Identity compare is always safe."""
+    def test_identity_compare_blocked_without_type_information(self):
+        """Equality and identity may dispatch to different user-defined methods."""
         source = """if x == None:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert len(hazards) == 1
+        assert hazards[0].hazard_type == "TYPE_DEPENDENT_COMPARISON"

@@ -365,7 +365,8 @@ def cmd_rules(args: argparse.Namespace) -> int:
 
     safe_print("\n" + "=" * 60)
     safe_print("Core Principle: Correctness first, optimization second.")
-    safe_print("Only optimizations passing BOTH safety AND verification are applied.")
+    safe_print("Only optimizations passing safety AND static structural checks are applied.")
+    safe_print("Static checks are not a formal proof of behavioral equivalence.")
 
     return 0
 
@@ -414,7 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # apply command
     apply_parser = subparsers.add_parser(
-        "apply", help="Apply safe, verified optimizations to file(s)"
+        "apply", help="Apply safe, static-checked optimizations to file(s)"
     )
     apply_parser.add_argument("path", help="Path to .py file or directory")
     apply_parser.add_argument(

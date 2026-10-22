@@ -208,10 +208,10 @@ class TestVerifyProposalListToSetIn(TestEquivalenceVerifier):
 
 
 class TestVerifySnippetEquivalence(TestEquivalenceVerifier):
-    """Tests for verify_snippet_equivalence."""
+    """Runtime snippet checks are intentionally disabled."""
 
-    def test_matching_outputs(self):
-        """Test matching outputs pass."""
+    def test_matching_outputs_are_not_executed(self):
+        """Static equality is not treated as runtime verification."""
         original = "result = x * 2"
         transformed = "result = x + x"
         contexts = [{"x": 5}, {"x": 0}, {"x": -3}]
@@ -219,51 +219,39 @@ class TestVerifySnippetEquivalence(TestEquivalenceVerifier):
         verified, notes = self.verifier.verify_snippet_equivalence(
             original, transformed, contexts, target_vars=["result"]
         )
-        assert verified is True
 
-    def test_mismatched_outputs(self):
-        """Test mismatched outputs fail."""
+        assert verified is False
+        assert "disabled" in notes.lower()
+        assert "not evaluated" in notes.lower()
+
+    def test_snippet_equivalence_never_executes_source(self, tmp_path):
+        """Verification must not execute analyzed source."""
+        marker = tmp_path / "executed.txt"
         original = "result = x * 2"
-        transformed = "result = x * 3"
-        contexts = [{"x": 5}]
+        transformed = (
+            f"open({str(marker)!r}, 'w').write('executed')\n"
+            "result = x + x"
+        )
 
         verified, notes = self.verifier.verify_snippet_equivalence(
-            original, transformed, contexts, target_vars=["result"]
+            original, transformed, [{"x": 5}], target_vars=["result"]
         )
+
         assert verified is False
+        assert "disabled" in notes.lower()
+        assert not marker.exists()
 
-    def test_matching_exceptions(self):
-        """Test matching exceptions pass."""
-        original = "result = 1 / x"
-        transformed = "result = 1 / x"
-        contexts = [{"x": 0}]
+    def test_static_verification_notes_do_not_claim_runtime_proof(self):
+        """Static checks must describe their actual scope."""
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        proposal = self._create_proposal(source, RuleID.LOOP_TO_COMP, "result")
 
-        verified, notes = self.verifier.verify_snippet_equivalence(
-            original, transformed, contexts, target_vars=["result"]
-        )
+        verified, notes = self.verifier.verify_proposal(proposal)
+
         assert verified is True
-
-    def test_mismatched_exceptions(self):
-        """Test mismatched exceptions fail."""
-        original = "result = 1 / x"
-        transformed = "result = x"  # No exception
-        contexts = [{"x": 0}]
-
-        verified, notes = self.verifier.verify_snippet_equivalence(
-            original, transformed, contexts, target_vars=["result"]
-        )
-        assert verified is False
-
-    def test_no_target_vars_compares_all(self):
-        """Test comparison of all variables when target_vars not specified."""
-        original = "a = 1\nb = 2"
-        transformed = "a = 1\nb = 3"  # Different b
-        contexts = [{}]
-
-        verified, notes = self.verifier.verify_snippet_equivalence(
-            original, transformed, contexts, target_vars=None
-        )
-        assert verified is False
+        assert "static checks passed" in notes.lower()
+        assert "runtime equivalence was not evaluated" in notes.lower()
+        assert "not a formal proof" in notes.lower()
 
 
 class TestTransformerIntegration(TestEquivalenceVerifier):

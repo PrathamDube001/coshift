@@ -52,6 +52,8 @@ class OptimizationProposal:
     transformed_code: str
     is_safe: bool = False
     hazards: list[SafetyHazard] = field(default_factory=list)
+    # True means safety and static structural checks passed. Kimiko does not
+    # execute submitted source, so this is not a runtime equivalence proof.
     verified: bool = False
     verification_notes: str = ""
     target_variable: str = ""
@@ -69,7 +71,7 @@ class AnalysisResult:
 
     @property
     def safe_proposals(self) -> list[OptimizationProposal]:
-        """Return only proposals that are both safe and verified."""
+        """Return proposals that passed safety and static structural checks."""
         return [p for p in self.proposals if p.is_safe and p.verified]
 
     @property

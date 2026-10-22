@@ -33,7 +33,7 @@ class TestCLICheck:
         exit_code, stdout, stderr = run_cli(["check", str(file_path)])
 
         assert exit_code == 0
-        assert "SAFE & VERIFIED" in stdout
+        assert "SAFE + STATIC CHECKS" in stdout
         assert "loop_to_comprehension" in stdout
         assert "result = [x * 2 for x in items]" in stdout
         # File should not be modified
@@ -64,7 +64,7 @@ class TestCLICheck:
         exit_code, stdout, stderr = run_cli(["check", str(file_path)])
 
         assert exit_code == 0
-        assert "SAFE & VERIFIED" in stdout
+        assert "SAFE + STATIC CHECKS" in stdout
         assert "BLOCKED (UNSAFE)" in stdout
         assert file_path.read_text() == source
 
@@ -115,7 +115,7 @@ class TestCLICheck:
         exit_code, stdout, stderr = run_cli(["check", str(tmp_path)])
 
         assert exit_code == 0
-        assert "safe.py" in stdout or "SAFE & VERIFIED" in stdout
+        assert "safe.py" in stdout or "SAFE + STATIC CHECKS" in stdout
         assert "unsafe.py" in stdout or "BLOCKED" in stdout
 
     def test_check_nonexistent_path(self, tmp_path: Path):
@@ -429,7 +429,7 @@ class TestCLIEndToEnd:
         # Check first
         exit_code, stdout, _ = run_cli(["check", str(file_path)])
         assert exit_code == 0
-        assert "SAFE & VERIFIED" in stdout
+        assert "SAFE + STATIC CHECKS" in stdout
 
         # Then apply
         exit_code, stdout, _ = run_cli(["apply", str(file_path)])
@@ -456,7 +456,7 @@ class TestCLIEndToEnd:
         assert "loop_to_comprehension" in stdout
         assert "dict_get_default" in stdout
         assert "list_to_set_in" in stdout
-        assert "Safe & Verified: 3" in stdout
+        assert "Safe + Static Checks: 3" in stdout
 
     def test_apply_all_three_rules(self, tmp_path: Path):
         """Test applying all three rules."""
@@ -546,7 +546,7 @@ class TestCLIDirectoryScanning:
         assert "Syntax error" in stderr
         assert "broken.py" in stderr
         # The healthy file is still processed.
-        assert "SAFE & VERIFIED" in stdout
+        assert "SAFE + STATIC CHECKS" in stdout
         # Bug report lists the failed file.
         assert "Bug Report:" in stdout
         assert "broken.py" in stdout
@@ -565,7 +565,7 @@ class TestCLIDirectoryScanning:
         assert "binary.py" in stdout
         assert "Bug Report:" in stdout
         # Healthy file still processed.
-        assert "SAFE & VERIFIED" in stdout
+        assert "SAFE + STATIC CHECKS" in stdout
 
     def test_diff_directory_prints_summary(self, tmp_path: Path):
         """The diff command also emits the directory summary."""

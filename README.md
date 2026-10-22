@@ -4,69 +4,124 @@
 
 > **Core Principle:** *"Correctness first, optimization second. Never make code shorter at the cost of changing its intended behavior."*
 
-Kimiko is a Python code optimizer that only applies transformations when it can **prove** they are semantically equivalent to the original code. It follows a strict five-pillar architecture where every optimization must pass both **safety analysis** AND **equivalence verification** before being applied.
+Kimiko analyzes Python source with the standard library's AST, rejects candidates
+that fail its safety checks, and applies only the rewrites that also pass a
+static structural check. It does **not** execute submitted source. The
+verification step is deliberately fail-closed and is **not** a formal proof of
+semantic equivalence.
 
 ## Five Pillars
 
 | Pillar | Module | Responsibility |
 |--------|--------|----------------|
-| **Code Analysis** | `analyzer.py` | Parse AST and detect optimization candidates |
-| **Safety Analysis** | `safety.py` | Detect side effects, mutations, scope leaks, semantic hazards |
-| **Code Transformation** | `transformer.py` | Apply verified, semantics-preserving AST rewrites |
-| **Verification** | `verifier.py` | Prove equivalence via static analysis + dynamic sandbox execution |
-| **Code Preview** | `preview.py` | Render diffs and explanations before any changes |
+| **Code Analysis** | `analyzer.py` | Parse the AST and detect optimization candidates |
+| **Safety Analysis** | `safety.py` | Detect scope, mutation, evaluation-count, and semantic hazards |
+| **Code Transformation** | `transformer.py` | Apply static-checked rewrites to the affected source ranges |
+| **Verification** | `verifier.py` | Run static structural checks; never execute submitted source |
+| **Code Preview** | `preview.py` | Render diffs and explanations before changes are written |
+
+## Requirements
+
+- Python 3.10+ (tested with Python 3.13)
+- Node.js 20.19+ (or 22.12+) and npm for `website2/`
+- Optional: [`uv`](https://docs.astral.sh/uv/) if you prefer `uv run`
 
 ## Installation
 
-```bash
-pip install -e .
+### PowerShell (Windows)
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev,web]"
+python -m pip install -r requirements-dev.txt
 ```
+
+### Command Prompt (Windows)
+
+```bat
+py -3.13 -m venv .venv
+.venv\Scripts\activate.bat
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev,web]"
+python -m pip install -r requirements-dev.txt
+```
+
+### macOS / Linux
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev,web]"
+python -m pip install -r requirements-dev.txt
+```
+
+## Run the Web Playground Locally
+
+There is one backend: the existing FastAPI adapter in `api/app.py`. Do not start
+a second service or reimplement analysis in the frontend.
+
+### Terminal 1 — FastAPI backend
+
+From the repository root:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
+```
+
+The backend defaults to allowing the Vite development origins
+`http://localhost:5173`, `http://127.0.0.1:5173`, and ports 3000/8080 on the
+same hosts. To use another explicit origin:
+
+```powershell
+$env:KIMIKO_CORS_ORIGINS = "http://127.0.0.1:5173"
+python -m uvicorn api.app:app --host 127.0.0.1 --port 8000
+```
+
+Wildcard CORS (`*`) is rejected at startup. This service has no authentication
+or rate limiting; keep it on localhost unless you add appropriate protections.
+
+### Terminal 2 — Vite frontend
+
+```powershell
+cd website2
+npm install
+Copy-Item .env.example .env
+npm run dev
+```
+
+`website2/.env.example` points the Playground at the existing backend:
+
+```dotenv
+VITE_KIMIKO_ANALYSIS_URL=http://127.0.0.1:8000/api/analyze
+```
+
+Open the URL printed by Vite (normally `http://localhost:5173/examples`). The
+frontend sends nothing when a file is chosen. It sends the file contents only
+after **Analyze source** is pressed.
 
 ## CLI Usage
 
-### `kimiko check` — Analyze without modifying
 ```bash
-# Analyze a single file
+# Preview a file without writing it
 kimiko check path/to/file.py
 
-# Analyze all .py files in a directory recursively
-kimiko check path/to/dir
-
-# Output JSON for programmatic use
-kimiko check path/to/file.py --json
-
-# Hide blocked proposals or diff
-kimiko check path/to/file.py --no-blocked --no-diff
-
-# Enable ANSI colors
-kimiko check path/to/file.py --color
-```
-
-### `kimiko diff` — Show only the changes
-```bash
-# Show unified diff for safe optimizations
+# Show only the proposed diff
 kimiko diff path/to/file.py
 
-# Custom context lines
-kimiko diff path/to/file.py --context 5
-```
-
-### `kimiko apply` — Write optimizations to disk
-```bash
-# Apply safe, verified optimizations
+# Write accepted static-checked changes (opt-in)
+kimiko apply path/to/file.py --dry-run
 kimiko apply path/to/file.py
-
-# Create .bak backups before modifying
 kimiko apply path/to/file.py --backup
 
-# Dry run: show what would change without writing
-kimiko apply path/to/file.py --dry-run
-```
-
-### `kimiko rules` — List all supported rules
-```bash
+# List rules
 kimiko rules
 ```
+
+With `uv` installed, the same commands can be run with `uv run kimiko ...`.
+The Playground does not invoke the CLI.
 
 ## Python API
 
@@ -81,53 +136,50 @@ for x in items:
 
 result = analyze_code(source, "example.py")
 
-# Check safe, verified optimizations
 for proposal in result.safe_proposals:
     print(f"Line {proposal.lineno}: {proposal.transformed_code}")
+    print(proposal.verification_notes)
 
-# See blocked proposals with hazards
 for proposal in result.blocked_proposals:
     for hazard in proposal.hazards:
-        print(f"  BLOCKED: {hazard.hazard_type} - {hazard.description}")
-
-# Get unified diff
-from kimiko import PreviewGenerator
-preview = PreviewGenerator()
-print(preview.generate_unified_diff(result))
+        print(f"BLOCKED: {hazard.hazard_type} - {hazard.description}")
 ```
 
-## Web Playground API
+`verified=True` means the safety gate and static structural checks passed. It
+does not mean the tool executed the code or proved runtime equivalence.
 
-The web playground is served by a small FastAPI bridge in `api/app.py` that
-exposes the same conservative pipeline over HTTP.
+## Web API
 
-```bash
-# Install the backend extras
-pip install -e ".[web]"
+### `GET /api/health`
 
-# Start the service (http://localhost:8000)
-uvicorn api.app:app --reload
+Liveness only:
+
+```json
+{"status": "ok", "version": "0.1.0"}
 ```
 
-### Web UI (Vite + React)
+### `GET /api/ready`
 
-The playground lives in `web/`. It uses Monaco for the Python editor and calls
-`/api/analyze` through the Vite dev proxy, so start the backend first.
+Readiness plus the actual rule allowlist:
 
-```bash
-cd web
-npm install
-npm run dev     # http://localhost:5173
-npm run build   # production bundle in web/dist/
+```json
+{
+  "status": "ready",
+  "analysis_ready": true,
+  "version": "0.1.0",
+  "enabled_rules": ["LOOP_TO_COMP", "DICT_GET", "LIST_TO_SET_IN"],
+  "disabled_rules": {
+    "SET_COMP": "...",
+    "DICT_COMP": "...",
+    "ANY_ALL_LOOP": "...",
+    "IDENTITY_COMPARE": "..."
+  }
+}
 ```
-
-The UI lets you edit Python, toggle which optimization rules are enabled, and
-inspect the transformed code, unified diff, applied optimizations, and blocked
-hazards side by side.
 
 ### `POST /api/analyze`
 
-Request body:
+Request:
 
 ```json
 {
@@ -136,103 +188,138 @@ Request body:
 }
 ```
 
-`enabled_rules` is optional and defaults to every rule. It accepts `RuleID`
-member names (`"LOOP_TO_COMP"`) or values (`"loop_to_comprehension"`); unknown
-names are ignored.
+- `code` is required and must be UTF-8 Python source.
+- `enabled_rules` is optional. It defaults to the three exposed rules above.
+- Member names (`"LOOP_TO_COMP"`) and enum values
+  (`"loop_to_comprehension"`) are accepted.
+- Unknown rules and explicitly disabled rules return `422`.
 
-Response body:
+Response (the four-field contract is preserved):
 
 ```json
 {
   "transformed_code": "result = [x * 2 for x in items]\n",
-  "diff": "--- a/<string>\n+++ b/<string>\n...",
+  "diff": "--- a/example.py\n+++ b/example.py\n...",
   "applied": [
-    {"rule": "LOOP_TO_COMP", "line": 1, "description": "Convert a for-loop with list.append() into a list comprehension"}
+    {
+      "rule": "LOOP_TO_COMP",
+      "line": 1,
+      "description": "Convert a for-loop with list.append() into a list comprehension"
+    }
   ],
-  "blocked": [
-    {"rule": "ANY_ALL_LOOP", "line": 25, "hazard": "SCOPE_LEAK", "description": "..."}
-  ]
+  "blocked": []
 }
 ```
 
-Code that fails to parse returns HTTP `400` with a `detail` message. Only
-optimizations that pass **both** safety analysis and equivalence verification
-appear in `applied`.
+`applied` lists only proposals whose changes are present in `transformed_code`.
+A candidate blocked by safety, static verification, or an overlap conflict is
+reported in `blocked` with a hazard name and description.
+
+### Limits and status codes
+
+| Condition | Status |
+|-----------|--------|
+| Invalid Python syntax | `400` |
+| Source over 512 KiB, 10,000 lines, AST depth 200, or 100,000 AST nodes | `413` |
+| Request body over 4 MiB | `413` |
+| Malformed payload, unknown rule, or disabled rule | `422` |
+| Unexpected engine failure | `500` with a generic message |
 
 ## Supported Rules
 
-| Rule ID | Description | Before | After |
-|---------|-------------|--------|-------|
-| `loop_to_comprehension` | Convert for-loop with append to list comprehension | `result = []\nfor x in items:\n    result.append(x*2)` | `result = [x*2 for x in items]` |
-| `dict_get_default` | Replace if/else key lookup with dict.get() | `if k in d: v=d[k] else: v=def` | `v = d.get(k, def)` |
-| `list_to_set_in` | Convert `x in [a,b,c]` to `x in {a,b,c}` | `if x in [1,2,3]: pass` | `if x in {1,2,3}: pass` |
+The Web API exposes only these three rules. The CLI can still analyze other
+patterns, but API-disabled rules are not available through the Playground.
+
+| API rule | Description | Example |
+|----------|-------------|---------|
+| `LOOP_TO_COMP` | Convert a list-append loop to a list comprehension | `for x in xs: out.append(x)` → `out = [x for x in xs]` |
+| `DICT_GET` | Replace an if/else key lookup with `dict.get()` | `if k in d: v=d[k] else: v=0` → `v = d.get(k, 0)` |
+| `LIST_TO_SET_IN` | Replace a constant-list membership test with a set literal | `x in [1,2,3]` → `x in {1,2,3}` |
+
+API-disabled rules:
+
+- `SET_COMP`
+- `DICT_COMP`
+- `ANY_ALL_LOOP`
+- `IDENTITY_COMPARE`
+
+They are rejected explicitly rather than silently ignored.
 
 ## Safety Guards
 
-Each rule is protected by specific hazard detectors:
+| Rule | Representative hazards |
+|------|------------------------|
+| `LOOP_TO_COMP` | `SCOPE_LEAK`, `SELF_REFERENCE`, `SIDE_EFFECT_HAZARD` |
+| `DICT_GET` | `EAGER_EVALUATION_HAZARD`, `EXPRESSION_REEVALUATION_HAZARD` |
+| `LIST_TO_SET_IN` | `UNHASHABLE_ELEMENT` |
 
-| Rule | Hazards Checked |
-|------|-----------------|
-| `loop_to_comprehension` | **SCOPE_LEAK** (loop var used after), **SELF_REFERENCE** (target in iterable/elt/cond), **SIDE_EFFECT_HAZARD** (yield/await/walrus/mutation) |
-| `dict_get_default` | **EAGER_EVALUATION_HAZARD** (default evaluated eagerly), **EXPRESSION_REEVALUATION_HAZARD** (key/dict re-evaluated) |
-| `list_to_set_in` | **UNHASHABLE_ELEMENT** (list contains unhashable: lists, dicts, sets, variables, calls) |
+Additional conservative behavior:
 
-## Verification
+- Transformations whose exact source span contains a comment are blocked, so a
+  comment is never silently dropped. Comments outside the edited span survive.
+- CRLF/LF line endings and the presence or absence of a final newline are
+  preserved where the edit allows it.
+- Overlapping candidates are not both applied. The wider transformation wins;
+  the overlapping candidate is reported as blocked rather than fabricated as
+  applied.
+- Source that does not parse is rejected before candidate analysis.
 
-Every safe candidate undergoes **two-tier verification**:
+## Verification Scope
 
-1. **Tier 1 — Static**: AST structure proof, symbol analysis, bytecode compilation
-2. **Tier 2 — Dynamic**: Sandbox execution with test values (sentinel values, edge cases)
+The verifier compiles and inspects the transformed AST and compares structural
+features with the original. It does **not** execute the source, import user
+modules, or run test inputs. If it cannot complete the static checks, the
+proposal is not applied. Its notes state this explicitly; callers should not
+treat `verified=True` as a formal equivalence proof.
 
-Only when **both tiers pass** is the optimization marked `verified=True` and applied.
+## Development
+
+```powershell
+# Backend tests
+python -m pytest -q
+
+# Frontend tests
+cd website2
+npm test
+
+# TypeScript checks
+npx tsc --noEmit -p tsconfig.json
+
+# Lint
+npm run lint
+
+# Production build
+npm run build
+```
+
+The repository's existing test suites include fixed sample code executed by the
+tests themselves; the API and verifier do not execute uploaded source.
 
 ## Architecture
 
 ```
 kimiko/
-├── models.py       # Shared dataclasses, enums (NO external deps)
+├── models.py       # Shared dataclasses and enums
 ├── analyzer.py     # AST traversal → CandidatePattern[]
-├── safety.py       # Hazard detection on CandidatePattern → SafetyHazard[]
-├── transformer.py  # Safe AST rewrites → transformed_code
-├── verifier.py     # Equivalence checking → verified: bool
-├── preview.py      # Diff rendering, explanations
-├── cli.py          # Entry point, orchestrates pipeline
-└── __init__.py     # Public API exports
+├── safety.py       # Hazard detection → SafetyHazard[]
+├── transformer.py  # Conservative source-range rewrites
+├── verifier.py     # Static structural verification (no exec)
+├── preview.py      # Diff and report rendering
+└── cli.py          # CLI entry point
+api/
+└── app.py          # FastAPI bridge used by website2/
+website2/           # Active Vite + React frontend
 ```
 
-**Import Rules (No Circular Dependencies):**
-- `models.py` ← all modules
-- `analyzer.py` ← `models.py`
-- `safety.py` ← `models.py`, `analyzer.py`
-- `transformer.py` ← `models.py`, `safety.py`
-- `verifier.py` ← `models.py`, `transformer.py`
-- `preview.py` ← `models.py`, `verifier.py`
-- `cli.py` ← all modules
+## Limitations
 
-## Development
-
-```bash
-# Run all tests
-pytest -v
-
-# Run with coverage
-pytest --cov=kimiko
-
-# Type checking
-mypy kimiko/
-
-# Linting
-ruff kimiko/
-```
-
-## Philosophy
-
-Kimiko is **conservative by default**:
-- If safety analysis is uncertain → **block** the optimization
-- If verification cannot prove equivalence → **block** the optimization
-- Optimizations are **opt-in**, not opt-out
-- Every hazard produces a `SafetyHazard` with line number and description
-- Every verification failure produces `verification_notes` explaining why
+- The exposed API supports three transformation rules.
+- Verification is static only; it is not runtime or formal equivalence proof.
+- There is no authentication, authorization, or rate limiting on the API.
+- The API is intended for local development and should not be exposed publicly
+  without a hardened deployment.
+- The Playground sends source to the configured backend when the user presses
+  Analyze. Choosing or dropping a file alone does not transmit it.
 
 ## License
 

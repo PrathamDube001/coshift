@@ -71,7 +71,7 @@ describe("Kimiko Transformation Lab playground", () => {
     expect(proposedRegion()).toHaveTextContent("No source loaded");
 
     const activePanel = screen.getByRole("tabpanel");
-    expect(activePanel).toHaveTextContent("Upload a Python file");
+    expect(activePanel).toHaveTextContent("Choose a Python file");
     expect(activePanel).toHaveTextContent("Nothing has been analyzed");
 
     expect(screen.getByRole("button", { name: "Download proposed .py" })).toBeDisabled();
@@ -110,7 +110,7 @@ describe("Kimiko Transformation Lab playground", () => {
     fireEvent.click(screen.getByRole("button", { name: /Expand file panel/ }));
 
     expect(screen.getByRole("button", { name: /Collapse file panel/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Upload a Python file" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Choose a Python file" })).toBeInTheDocument();
     expect(screen.getByText("Python (.py)")).toBeInTheDocument();
     expect(originalRegion()).toHaveTextContent("value = 1");
 
@@ -161,7 +161,7 @@ describe("Kimiko Transformation Lab playground", () => {
 
   it("accepts a dropped .py file", async () => {
     await renderPlayground();
-    const dropzone = screen.getByRole("button", { name: "Upload a Python file" });
+    const dropzone = screen.getByRole("button", { name: "Choose a Python file" });
     const file = pythonFile("value = 1\n", "dropped.py");
 
     fireEvent.drop(dropzone, {
