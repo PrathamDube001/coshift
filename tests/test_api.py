@@ -294,6 +294,16 @@ class TestAnalyzeEndpoint:
         assert response.status_code == 413
         assert "512" in response.json()["detail"]
 
+    def test_supported_large_source_is_analyzed_not_rejected(self):
+        code = "\n".join(f"value_{index} = {index}" for index in range(MAX_SOURCE_LINES))
+        response = client.post("/api/analyze", json={"code": code})
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["applied"] == []
+        assert body["blocked"] == []
+        assert body["transformed_code"] == code
+
     def test_line_limit_returns_413(self):
         code = "x = 1\n" * (MAX_SOURCE_LINES + 1)
         response = client.post("/api/analyze", json={"code": code})

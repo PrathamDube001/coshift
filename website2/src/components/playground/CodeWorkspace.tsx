@@ -48,10 +48,13 @@ const ERROR_TITLES: Record<PlaygroundAnalysisErrorReason, string> = {
   unavailable: "Backend unavailable",
   server: "Analysis service error",
   request: "Analysis failed",
+  timeout: "Analysis timed out",
 };
 
 function isRetryable(reason: PlaygroundAnalysisErrorReason): boolean {
-  return reason === "unavailable" || reason === "server" || reason === "request";
+  return (
+    reason === "unavailable" || reason === "server" || reason === "request" || reason === "timeout"
+  );
 }
 
 const STAGES = ["Source", "Analyze", "Transform", "Review"] as const;
@@ -337,7 +340,9 @@ function MobileDiffPane({
   heightClassName: string;
 }) {
   let content: ReactNode;
-  if (!source) {
+  if (!active) {
+    content = null;
+  } else if (!source) {
     content = (
       <EmptyState icon={GitCompareArrows} title="No source loaded">
         Choose a Python file before a comparison can be made.

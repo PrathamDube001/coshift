@@ -29,6 +29,34 @@ const configuredEndpoint = (() => {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 })();
 
+const ANALYSIS_TIMEOUT_MS = 60_000;
+
+function combineAbortSignals(signals: AbortSignal[]): {
+  signal: AbortSignal;
+  dispose: () => void;
+} {
+  const controller = new AbortController();
+  const listeners: Array<() => void> = [];
+  const abort = () => controller.abort();
+
+  for (const signal of signals) {
+    if (signal.aborted) {
+      abort();
+      break;
+    }
+    const listener = () => abort();
+    signal.addEventListener("abort", listener, { once: true });
+    listeners.push(() => signal.removeEventListener("abort", listener));
+  }
+
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const remove of listeners) remove();
+    },
+  };
+}
+
 export class PlaygroundAnalysisError extends Error {
   readonly reason: PlaygroundAnalysisErrorReason;
   readonly status: number | null;
@@ -213,11 +241,22 @@ async function errorDetail(response: Response): Promise<string | null> {
 
 export async function analyzePlaygroundSource(
   source: PlaygroundSource,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<PlaygroundAnalysisResult> {
   if (configuredEndpoint === null) {
     throw new BackendNotConnectedError();
   }
+
+  const timeoutMs = Math.max(1, options.timeoutMs ?? ANALYSIS_TIMEOUT_MS);
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, timeoutMs);
+  const combined = combineAbortSignals(
+    options.signal ? [options.signal, timeoutController.signal] : [timeoutController.signal],
+  );
 
   const request: RequestInit = {
     method: "POST",
@@ -226,50 +265,57 @@ export async function analyzePlaygroundSource(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ code: source.content }),
+    signal: combined.signal,
   };
 
-  if (options.signal) {
-    request.signal = options.signal;
-  }
-
-  let response: Response;
   try {
-    response = await fetch(configuredEndpoint, request);
+    const response = await fetch(configuredEndpoint, request);
+
+    if (!response.ok) {
+      const detail = await errorDetail(response);
+      throw new PlaygroundAnalysisError(
+        detail ?? `The analysis service returned HTTP ${response.status}.`,
+        { reason: reasonForStatus(response.status), status: response.status },
+      );
+    }
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (timedOut) throw error;
+      throw new PlaygroundAnalysisError("The analysis service did not return valid JSON.", {
+        reason: "server",
+        status: response.status,
+      });
+    }
+
+    try {
+      return parseAnalysisResponse(payload, source);
+    } catch (error) {
+      if (error instanceof PlaygroundAnalysisError) {
+        throw new PlaygroundAnalysisError(error.message, {
+          reason: error.reason === "request" ? "server" : error.reason,
+          status: response.status,
+        });
+      }
+      throw error;
+    }
   } catch (error) {
+    if (timedOut) {
+      throw new PlaygroundAnalysisError(
+        `The analysis request timed out after ${Math.max(1, Math.round(timeoutMs / 1000))} seconds. No result was applied. Check the backend and try again.`,
+        { reason: "timeout" },
+      );
+    }
+    if (error instanceof PlaygroundAnalysisError) throw error;
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new PlaygroundAnalysisError(
       "The analysis service could not be reached. Check the connection and try again.",
       { reason: "unavailable" },
     );
-  }
-
-  if (!response.ok) {
-    const detail = await errorDetail(response);
-    throw new PlaygroundAnalysisError(
-      detail ?? `The analysis service returned HTTP ${response.status}.`,
-      { reason: reasonForStatus(response.status), status: response.status },
-    );
-  }
-
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new PlaygroundAnalysisError("The analysis service did not return valid JSON.", {
-      reason: "server",
-      status: response.status,
-    });
-  }
-
-  try {
-    return parseAnalysisResponse(payload, source);
-  } catch (error) {
-    if (error instanceof PlaygroundAnalysisError) {
-      throw new PlaygroundAnalysisError(error.message, {
-        reason: error.reason === "request" ? "server" : error.reason,
-        status: response.status,
-      });
-    }
-    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    combined.dispose();
   }
 }

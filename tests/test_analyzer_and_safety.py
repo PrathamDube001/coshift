@@ -180,6 +180,68 @@ for x in items:
         hazards = safety.check_candidate(candidates[0])
         assert len(hazards) == 0
 
+    def test_reused_loop_target_shadows_later_loop_body(self):
+        """A later loop with the same target does not observe the first loop's leak."""
+        source = """first = []
+for item in values:
+    first.append(item * 2)
+second = []
+for item in other:
+    second.append(item * 2)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        safety = SafetyAnalyzer()
+        for candidate in candidates:
+            assert safety.check_candidate(candidate) == []
+
+    def test_scope_leak_detected_after_reused_loop_target(self):
+        """A real read after the later loop still blocks the transformation."""
+        source = """first = []
+for item in values:
+    first.append(item * 2)
+second = []
+for item in other:
+    second.append(item * 2)
+print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        safety = SafetyAnalyzer()
+        last_hazards = safety.check_candidate(candidates[-1])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in last_hazards)
+
+    def test_scope_leak_detected_inside_following_branch(self):
+        """Uses nested in a following conditional are still found."""
+        source = """result = []
+for item in values:
+    result.append(item * 2)
+if enabled:
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_scope_leak_detected_inside_following_while(self):
+        """Following while statements are scanned without attribute errors."""
+        source = """result = []
+for item in values:
+    result.append(item * 2)
+while enabled:
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_scope_leak_detected_in_empty_loop_else(self):
+        """A following loop's else can observe the previous value when it is empty."""
+        source = """result = []
+for item in values:
+    result.append(item * 2)
+for item in empty:
+    pass
+else:
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
     def test_scope_leak_loop_var_used_after(self):
         """Test SCOPE_LEAK when loop variable used after loop."""
         source = """result = []

@@ -39,12 +39,11 @@ class SafetyAnalyzer:
         iterable_node = metadata.get("iterable_node")
         elt_node = metadata.get("elt_node")
         cond_node = metadata.get("cond_node")
-        following_stmts = metadata.get("following_stmts", [])
         enclosing_scope = metadata.get("enclosing_scope_node")
 
         # SCOPE_LEAK: Check if loop_var is used after the loop
         if loop_var:
-            if self._is_name_used_in_stmts(loop_var, following_stmts):
+            if self._is_name_used_after(candidate, loop_var):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
                     description=f"Loop variable '{loop_var}' is used after the loop; comprehension would not leak it",
@@ -153,7 +152,6 @@ class SafetyAnalyzer:
             iterable_node = metadata.get("iterable_node")
             elt_node = metadata.get("elt_node")
             cond_node = metadata.get("cond_node")
-            following_stmts = metadata.get("following_stmts", [])
             enclosing_scope = metadata.get("enclosing_scope_node")
             target_var = candidate.target_variable
         elif candidate.rule_id == RuleID.DICT_COMP:
@@ -162,7 +160,6 @@ class SafetyAnalyzer:
             loop_var = loop_vars[0] if loop_vars else None  # Use key var as primary
             iterable_node = metadata.get("iterable_node")
             cond_node = None  # Dict comp doesn't have filter condition in current impl
-            following_stmts = metadata.get("following_stmts", [])
             enclosing_scope = metadata.get("enclosing_scope_node")
             target_var = candidate.target_variable
         else:
@@ -178,7 +175,7 @@ class SafetyAnalyzer:
             loop_vars = (loop_var,) if loop_var else ()
 
         for loop_name in loop_vars:
-            if self._is_name_used_in_stmts(loop_name, following_stmts):
+            if self._is_name_used_after(candidate, loop_name):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
                     description=f"Loop variable '{loop_name}' is used after the loop; comprehension would not leak it",
@@ -234,7 +231,6 @@ class SafetyAnalyzer:
         loop_var = metadata.get("loop_var")
         iterable_node = metadata.get("iterable_node")
         cond_node = metadata.get("cond_node")
-        following_stmts = metadata.get("following_stmts", [])
         enclosing_scope = metadata.get("enclosing_scope_node")
         target_var = candidate.target_variable
 
@@ -250,7 +246,7 @@ class SafetyAnalyzer:
 
         # SCOPE_LEAK: Check if loop_var is used after the loop
         if loop_var:
-            if self._is_name_used_in_stmts(loop_var, following_stmts):
+            if self._is_name_used_after(candidate, loop_var):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
                     description=f"Loop variable '{loop_var}' is used after the loop; any()/all() would not leak it",
@@ -266,7 +262,7 @@ class SafetyAnalyzer:
 
         # SCOPE_LEAK for target variable (accumulator)
         if target_var:
-            if self._is_name_used_in_stmts(target_var, following_stmts):
+            if self._is_name_used_after(candidate, target_var):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
                     description=f"Accumulator '{target_var}' is used after the loop; any()/all() would not preserve final value",
@@ -321,6 +317,20 @@ class SafetyAnalyzer:
         ]
 
     # Helper methods
+
+    def _is_name_used_after(self, candidate: CandidatePattern, name: str) -> bool:
+        """Check same-block use after a candidate, using the analyzer's index.
+
+        Falls back to the original subtree walk for candidates constructed
+        without an index (for example, by third-party callers or tests).
+        """
+        usage = candidate.metadata.get("_scope_usage")
+        start = candidate.metadata.get("following_start")
+        if usage is not None and isinstance(start, int):
+            return bool(usage.used_at_or_after(start, name))
+        return self._is_name_used_in_stmts(
+            name, candidate.metadata.get("following_stmts", [])
+        )
 
     def _is_name_used_in_stmts(self, name: str, stmts: list[ast.AST]) -> bool:
         """Check if a name is loaded in any of the statements, accounting for shadowing."""

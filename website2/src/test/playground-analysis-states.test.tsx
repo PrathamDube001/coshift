@@ -187,4 +187,16 @@ describe("Playground analysis state labels", () => {
     expect(screen.getAllByText("Backend unavailable").length).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "Try analysis again" })).toBeInTheDocument();
   });
+
+  it("shows a timeout distinctly and allows retry", () => {
+    renderTabs({
+      status: "error",
+      reason: "timeout",
+      message: "The analysis request timed out after 60 seconds. No result was applied.",
+    });
+
+    expect(screen.getAllByText("Analysis timed out").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/No result was applied/).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Try analysis again" })).toBeInTheDocument();
+  });
 });

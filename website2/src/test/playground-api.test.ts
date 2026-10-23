@@ -147,6 +147,36 @@ describe("playground API boundary", () => {
     });
   });
 
+  it("stops a stalled request with an explicit timeout reason", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubEnv("VITE_KIMIKO_ANALYSIS_URL", "http://engine.test/api/analyze");
+      const fetchMock = vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const { analyzePlaygroundSource } = await loadApi();
+
+      const request = analyzePlaygroundSource(SOURCE, { timeoutMs: 25 });
+      const rejection = expect(request).rejects.toMatchObject({
+        reason: "timeout",
+        status: null,
+        message: expect.stringContaining("timed out"),
+      });
+      await vi.advanceTimersByTimeAsync(30);
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("distinguishes blocked results from no-op results", async () => {
     vi.stubEnv("VITE_KIMIKO_ANALYSIS_URL", "http://engine.test/api/analyze");
     const blockedResponse = {

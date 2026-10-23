@@ -36,7 +36,7 @@ export interface PlaygroundAnalysisResult {
 }
 
 export type PlaygroundAnalysisErrorReason =
-  "syntax" | "too-large" | "invalid-request" | "unavailable" | "server" | "request";
+  "syntax" | "too-large" | "invalid-request" | "unavailable" | "server" | "request" | "timeout";
 
 export interface PlaygroundSource {
   name: string;

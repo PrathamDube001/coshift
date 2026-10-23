@@ -354,9 +354,9 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         try:
-            _read_source_tree(request.code)
+            source_tree = _read_source_tree(request.code)
 
-            candidates = CodeAnalyzer(request.code).find_candidates()
+            candidates = CodeAnalyzer(request.code, tree=source_tree).find_candidates()
             selected = [
                 candidate
                 for candidate in candidates

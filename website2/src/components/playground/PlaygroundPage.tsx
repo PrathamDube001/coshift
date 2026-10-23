@@ -35,9 +35,15 @@ function WorkspaceStatus({
               ? "Backend unavailable"
               : analysis.reason === "server"
                 ? "Backend error"
-                : "Analysis failed";
+                : analysis.reason === "timeout"
+                  ? "Analysis timed out"
+                  : "Analysis failed";
     return (
-      <StatusPill tone={analysis.reason === "unavailable" ? "warning" : "danger"}>
+      <StatusPill
+        tone={
+          analysis.reason === "unavailable" || analysis.reason === "timeout" ? "warning" : "danger"
+        }
+      >
         {label}
       </StatusPill>
     );

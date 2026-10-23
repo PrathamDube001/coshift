@@ -1,10 +1,16 @@
 import { GitCompareArrows } from "lucide-react";
+import { useMemo, useRef } from "react";
 
+import { useVirtualLines } from "@/hooks/use-virtual-lines";
 import { StatusPill } from "@/components/playground/PlaygroundUi";
 import { highlightLine } from "@/components/site/Code";
 import { diffStats } from "@/lib/playground/diff";
 import type { PlaygroundDiffLine } from "@/lib/playground/types";
 import { cn } from "@/lib/utils";
+
+const VIRTUALIZATION_THRESHOLD = 500;
+const DIFF_ROW_HEIGHT = 20;
+const diffRowHeight = () => DIFF_ROW_HEIGHT;
 
 function DiffRow({ line, index }: { line: PlaygroundDiffLine; index: number }) {
   const prefix = line.type === "add" ? "+" : line.type === "remove" ? "−" : " ";
@@ -67,6 +73,23 @@ export function UnifiedDiffView({
   maxHeightClassName?: string;
 }) {
   const stats = diffStats(diff);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const virtualized = diff.length > VIRTUALIZATION_THRESHOLD;
+  const virtual = useVirtualLines({
+    count: diff.length,
+    containerRef,
+    enabled: virtualized,
+    rowHeightFor: diffRowHeight,
+  });
+  const longestText = useMemo(() => {
+    if (!virtualized) return null;
+    let longest = "";
+    for (const line of diff) {
+      if (line.text.length > longest.length) longest = line.text;
+    }
+    return longest;
+  }, [diff, virtualized]);
+  const visibleDiff = virtualized ? diff.slice(virtual.start, virtual.end) : diff;
 
   return (
     <div className={cn("space-y-3", className)}>
@@ -96,8 +119,10 @@ export function UnifiedDiffView({
         </p>
       ) : (
         <div
+          ref={containerRef}
           role="region"
           aria-label="Unified diff between original and proposed code"
+          data-virtualized={virtualized ? "true" : "false"}
           tabIndex={0}
           className={cn(
             "overflow-auto rounded-lg border border-border bg-background/45",
@@ -106,9 +131,29 @@ export function UnifiedDiffView({
         >
           <pre className="w-max min-w-full py-2 font-mono text-[12px] leading-5">
             <code className="block min-w-full">
-              {diff.map((line, index) => (
-                <DiffRow key={`${line.type}-${index}`} line={line} index={index} />
-              ))}
+              {longestText === null ? null : (
+                <span
+                  aria-hidden="true"
+                  className="invisible block h-0 overflow-hidden whitespace-pre"
+                  style={{ width: "max-content" }}
+                >
+                  {longestText === "" ? " " : longestText}
+                </span>
+              )}
+              {virtualized && virtual.top > 0 ? (
+                <span aria-hidden="true" className="block" style={{ height: `${virtual.top}px` }} />
+              ) : null}
+              {visibleDiff.map((line, offset) => {
+                const index = virtualized ? virtual.start + offset : offset;
+                return <DiffRow key={`${line.type}-${index}`} line={line} index={index} />;
+              })}
+              {virtualized && virtual.bottom > 0 ? (
+                <span
+                  aria-hidden="true"
+                  className="block"
+                  style={{ height: `${virtual.bottom}px` }}
+                />
+              ) : null}
             </code>
           </pre>
         </div>

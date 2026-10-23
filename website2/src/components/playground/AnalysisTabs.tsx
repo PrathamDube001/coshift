@@ -42,10 +42,13 @@ const ERROR_TITLES: Record<PlaygroundAnalysisErrorReason, string> = {
   unavailable: "Backend unavailable",
   server: "Analysis service error",
   request: "Analysis failed",
+  timeout: "Analysis timed out",
 };
 
 function isRetryable(reason: PlaygroundAnalysisErrorReason): boolean {
-  return reason === "unavailable" || reason === "server" || reason === "request";
+  return (
+    reason === "unavailable" || reason === "server" || reason === "request" || reason === "timeout"
+  );
 }
 
 const FINDING_META: Record<
@@ -665,7 +668,7 @@ export function AnalysisTabs({
               hidden={activeTab !== tab.id}
               className="min-h-[180px] p-3 focus-visible:outline-offset-[-2px] sm:p-4"
             >
-              {panelFor(tab.id)}
+              {activeTab === tab.id ? panelFor(tab.id) : null}
             </div>
           ))}
         </div>

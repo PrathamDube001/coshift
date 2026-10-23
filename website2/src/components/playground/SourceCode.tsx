@@ -1,8 +1,19 @@
-import { useMemo, type ReactNode, type Ref, type UIEventHandler } from "react";
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  type MutableRefObject,
+  type ReactNode,
+  type Ref,
+  type UIEventHandler,
+} from "react";
 
+import { useVirtualLines } from "@/hooks/use-virtual-lines";
 import { splitCodeLines } from "@/lib/playground/file";
 import { cn } from "@/lib/utils";
 import { highlightLine } from "@/components/site/Code";
+
+const VIRTUALIZATION_THRESHOLD = 500;
 
 export function CodeSurface({
   code,
@@ -30,14 +41,60 @@ export function CodeSurface({
   onScroll?: UIEventHandler<HTMLDivElement>;
 }) {
   const lines = useMemo(() => (code === null ? [] : splitCodeLines(code)), [code]);
+  const surfaceRef = useRef<HTMLDivElement>(null);
+  const attachContainerRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      surfaceRef.current = node;
+      if (!containerRef) return;
+      if (typeof containerRef === "function") {
+        containerRef(node);
+      } else {
+        (containerRef as MutableRefObject<HTMLDivElement | null>).current = node;
+      }
+    },
+    [containerRef],
+  );
+  const virtualized = lines.length > VIRTUALIZATION_THRESHOLD;
+
+  const rowHeightFor = useCallback(
+    (index: number, viewportWidth: number) => {
+      const lineHeight = fontSize * 1.7;
+      if (!wrap) return lineHeight;
+      const availableWidth = Math.max(120, viewportWidth - 72);
+      const charactersPerRow = Math.max(8, Math.floor(availableWidth / (fontSize * 0.61)));
+      const line = lines[index] ?? "";
+      const expandedLength = line.includes("\t") ? line.replace(/\t/g, "    ").length : line.length;
+      return Math.max(1, Math.ceil(expandedLength / charactersPerRow)) * lineHeight;
+    },
+    [fontSize, lines, wrap],
+  );
+
+  const virtual = useVirtualLines({
+    count: lines.length,
+    containerRef: surfaceRef,
+    enabled: virtualized,
+    rowHeightFor,
+  });
+
+  const longestLine = useMemo(() => {
+    if (!virtualized || wrap) return null;
+    let longest = "";
+    for (const line of lines) {
+      if (line.length > longest.length) longest = line;
+    }
+    return longest;
+  }, [lines, virtualized, wrap]);
+
+  const visibleLines = virtualized ? lines.slice(virtual.start, virtual.end) : lines;
 
   return (
     <div
-      ref={containerRef}
+      ref={attachContainerRef}
       role="region"
       aria-label={label}
       aria-busy={busy}
       data-wrap={wrap ? "true" : "false"}
+      data-virtualized={virtualized ? "true" : "false"}
       tabIndex={code === null ? -1 : 0}
       onScroll={onScroll}
       className={cn(
@@ -58,7 +115,20 @@ export function CodeSurface({
           style={{ fontSize: `${fontSize}px`, lineHeight: 1.7 }}
         >
           <code className="block min-w-full">
-            {lines.map((line, index) => {
+            {longestLine === null ? null : (
+              <span
+                aria-hidden="true"
+                className="invisible block h-0 overflow-hidden whitespace-pre"
+                style={{ width: "max-content" }}
+              >
+                {longestLine === "" ? " " : longestLine}
+              </span>
+            )}
+            {virtualized && virtual.top > 0 ? (
+              <span aria-hidden="true" className="block" style={{ height: `${virtual.top}px` }} />
+            ) : null}
+            {visibleLines.map((line, offset) => {
+              const index = virtualized ? virtual.start + offset : offset;
               const lineNumber = index + 1;
               const added = addedLineNumbers?.has(lineNumber) ?? false;
               const removed = removedLineNumbers?.has(lineNumber) ?? false;
@@ -95,6 +165,13 @@ export function CodeSurface({
                 </span>
               );
             })}
+            {virtualized && virtual.bottom > 0 ? (
+              <span
+                aria-hidden="true"
+                className="block"
+                style={{ height: `${virtual.bottom}px` }}
+              />
+            ) : null}
           </code>
         </pre>
       )}

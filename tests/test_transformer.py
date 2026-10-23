@@ -1,6 +1,7 @@
 """Tests for kimiko.transformer module."""
 
 import ast
+import time
 import pytest
 from kimiko.transformer import CodeTransformer
 from kimiko.analyzer import CodeAnalyzer
@@ -620,3 +621,34 @@ print(result)"""
         exec(result.transformed_source, {}, trans_out)
 
         assert orig_out == trans_out
+
+
+class TestLargeSourcePerformance:
+    """Regression coverage for large-but-supported playground sources."""
+
+    def test_many_loop_candidates_do_not_rescan_the_suffix_quadratically(self):
+        """A 3,000-line source with 1,000 loops should finish in seconds.
+
+        Before the suffix index was introduced this case took tens of seconds
+        because every candidate walked every following statement twice.
+        """
+        lines = ["values = list(range(100))"]
+        for index in range(1_000):
+            lines.extend(
+                [
+                    f"result_{index} = []",
+                    f"for item_{index} in values:",
+                    f"    result_{index}.append(item_{index} * 2)",
+                ]
+            )
+        source = "\n".join(lines) + "\n"
+
+        started = time.perf_counter()
+        result = CodeTransformer().transform_source(source)
+        elapsed = time.perf_counter() - started
+
+        assert len(result.proposals) == 1_000
+        assert len(result.safe_proposals) == 1_000
+        assert "result_0 = [item_0 * 2 for item_0 in values]" in result.transformed_source
+        assert "result_999 = [item_999 * 2 for item_999 in values]" in result.transformed_source
+        assert elapsed < 15.0

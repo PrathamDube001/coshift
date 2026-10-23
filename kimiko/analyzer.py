@@ -9,12 +9,86 @@ import textwrap
 from kimiko.models import CandidatePattern, RuleID
 
 
+def _target_names(target: ast.AST) -> frozenset[str]:
+    """Return the names bound by a loop or comprehension target."""
+    return frozenset(
+        node.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+
+
+def _loaded_names(node: ast.AST) -> frozenset[str]:
+    """Collect names loaded by a statement, honoring nested loop bindings.
+
+    The result is intentionally conservative: a load inside a nested function
+    still counts as a use of the outer name. Nested loop and comprehension
+    targets do shadow the name inside their bodies, which mirrors the previous
+    safety check while avoiding repeated whole-subtree walks.
+    """
+    names: set[str] = set()
+
+    def visit(current: ast.AST, bound: frozenset[str]) -> None:
+        if isinstance(current, ast.Name):
+            if isinstance(current.ctx, ast.Load) and current.id not in bound:
+                names.add(current.id)
+            return
+
+        if isinstance(current, (ast.For, ast.AsyncFor)):
+            visit(current.iter, bound)
+            inner = bound | _target_names(current.target)
+            for child in current.body:
+                visit(child, inner)
+            # ``else`` runs even when the iterable is empty. In that case the
+            # loop target was never assigned, so a read there can still observe
+            # the value leaked by an earlier loop.
+            for child in current.orelse:
+                visit(child, bound)
+            return
+
+        if isinstance(current, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            inner = bound
+            for generator in current.generators:
+                visit(generator.iter, inner)
+                inner = inner | _target_names(generator.target)
+                for condition in generator.ifs:
+                    visit(condition, inner)
+            if isinstance(current, ast.DictComp):
+                visit(current.key, inner)
+                visit(current.value, inner)
+            else:
+                visit(current.elt, inner)
+            return
+
+        for child in ast.iter_child_nodes(current):
+            visit(child, bound)
+
+    visit(node, frozenset())
+    return frozenset(names)
+
+
+class _ScopeUsageIndex:
+    """O(1) lookup for whether a name is loaded after a statement index."""
+
+    __slots__ = ("_last_load",)
+
+    def __init__(self, body: list[ast.stmt]) -> None:
+        last_load: dict[str, int] = {}
+        for index, statement in enumerate(body):
+            for name in _loaded_names(statement):
+                last_load[name] = index
+        self._last_load = last_load
+
+    def used_at_or_after(self, start: int, name: str) -> bool:
+        return self._last_load.get(name, -1) >= start
+
+
 class CodeAnalyzer:
     """Analyzes AST to find optimization candidates."""
 
-    def __init__(self, source_code: str) -> None:
+    def __init__(self, source_code: str, tree: ast.AST | None = None) -> None:
         self.source_code = source_code
-        self.tree = ast.parse(source_code)
+        self.tree = tree if tree is not None else ast.parse(source_code)
         self.lines = source_code.splitlines()
 
     def find_candidates(self) -> list[CandidatePattern]:
@@ -108,64 +182,46 @@ class CodeAnalyzer:
             if handler_body:
                 statement_lists.append(handler_body)
         
-        # Check each statement list for patterns
+        # Check each statement list for patterns. Pair patterns are checked in a
+        # single walk of the body so large files do not allocate a suffix slice
+        # for every possible pair.
         for body in statement_lists:
             if not body:
                 continue
-            
-            # Check for LOOP_TO_COMP pattern (two consecutive statements)
+
+            first_body_candidate = len(candidates)
             for i in range(len(body) - 1):
                 stmt1 = body[i]
                 stmt2 = body[i + 1]
+                following_start = i + 2
 
-                candidate = self._detect_loop_to_comp(stmt1, stmt2, body[i + 2:], enclosing_scope)
-                if candidate:
-                    candidates.append(candidate)
+                for detector in (
+                    self._detect_loop_to_comp,
+                    self._detect_set_comp,
+                    self._detect_dict_comp,
+                    self._detect_any_all_loop,
+                ):
+                    candidate = detector(stmt1, stmt2, following_start, enclosing_scope)
+                    if candidate:
+                        candidates.append(candidate)
 
-            # Check for DICT_GET pattern (if-else statement)
             for stmt in body:
                 if isinstance(stmt, ast.If):
                     candidate = self._detect_dict_get(stmt, enclosing_scope)
                     if candidate:
                         candidates.append(candidate)
+                self._detect_comparisons_recursive(stmt, candidates, enclosing_scope)
 
-            # Check for LIST_TO_SET_IN pattern (compare nodes)
-            for stmt in body:
-                self._detect_list_to_set_in_recursive(stmt, candidates, enclosing_scope)
-            
-            # Check for SET_COMP pattern (set comprehension)
-            for i in range(len(body) - 1):
-                stmt1 = body[i]
-                stmt2 = body[i + 1]
-                candidate = self._detect_set_comp(stmt1, stmt2, body[i + 2:], enclosing_scope)
-                if candidate:
-                    candidates.append(candidate)
-            
-            # Check for DICT_COMP pattern (dict comprehension)
-            for i in range(len(body) - 1):
-                stmt1 = body[i]
-                stmt2 = body[i + 1]
-                candidate = self._detect_dict_comp(stmt1, stmt2, body[i + 2:], enclosing_scope)
-                if candidate:
-                    candidates.append(candidate)
-            
-            # Check for ANY_ALL_LOOP pattern (any/all loop)
-            for i in range(len(body) - 1):
-                stmt1 = body[i]
-                stmt2 = body[i + 1]
-                candidate = self._detect_any_all_loop(stmt1, stmt2, body[i + 2:], enclosing_scope)
-                if candidate:
-                    candidates.append(candidate)
-
-            # Check for IDENTITY_COMPARE pattern (identity comparisons)
-            for stmt in body:
-                self._detect_identity_compare_recursive(stmt, candidates, enclosing_scope)
+            if len(candidates) > first_body_candidate:
+                usage = _ScopeUsageIndex(body)
+                for candidate in candidates[first_body_candidate:]:
+                    candidate.metadata["_scope_usage"] = usage
 
     def _detect_loop_to_comp(
         self,
         stmt1: ast.AST,
         stmt2: ast.AST,
-        following_stmts: list[ast.AST],
+        following_start: int,
         enclosing_scope: ast.AST,
     ) -> CandidatePattern | None:
         """Detect for loops that can be converted to comprehensions (including async for)."""
@@ -227,7 +283,7 @@ class CodeAnalyzer:
                 "iterable_node": iterable,
                 "elt_node": elt_node,
                 "cond_node": cond_node,
-                "following_stmts": following_stmts,
+                "following_start": following_start,
                 "enclosing_scope_node": enclosing_scope,
                 "is_async": is_async,
             },
@@ -331,17 +387,18 @@ class CodeAnalyzer:
             },
         )
 
-    def _detect_list_to_set_in_recursive(
+    def _detect_comparisons_recursive(
         self,
         node: ast.AST,
         candidates: list[CandidatePattern],
         enclosing_scope: ast.AST,
     ) -> None:
-        """Recursively search for LIST_TO_SET_IN patterns."""
+        """Search a statement once for all comparison-based patterns."""
         if isinstance(node, ast.Compare):
             self._detect_list_to_set_in(node, candidates, enclosing_scope)
+            self._detect_identity_compare(node, candidates, enclosing_scope)
         for child in ast.iter_child_nodes(node):
-            self._detect_list_to_set_in_recursive(child, candidates, enclosing_scope)
+            self._detect_comparisons_recursive(child, candidates, enclosing_scope)
 
     def _detect_list_to_set_in(
         self,
@@ -386,7 +443,7 @@ class CodeAnalyzer:
         self,
         stmt1: ast.AST,
         stmt2: ast.AST,
-        following_stmts: list[ast.AST],
+        following_start: int,
         enclosing_scope: ast.AST,
     ) -> CandidatePattern | None:
         """Detect set() initialization followed by loop with add() calls."""
@@ -452,7 +509,7 @@ class CodeAnalyzer:
                 "iterable_node": iterable,
                 "elt_node": elt_node,
                 "cond_node": cond_node,
-                "following_stmts": following_stmts,
+                "following_start": following_start,
                 "enclosing_scope_node": enclosing_scope,
                 "is_async": is_async,
             },
@@ -462,7 +519,7 @@ class CodeAnalyzer:
         self,
         stmt1: ast.AST,
         stmt2: ast.AST,
-        following_stmts: list[ast.AST],
+        following_start: int,
         enclosing_scope: ast.AST,
     ) -> CandidatePattern | None:
         """Detect dict() or {} initialization followed by loop with key-value assignments."""
@@ -533,7 +590,7 @@ class CodeAnalyzer:
                 "key_var": key_var,
                 "val_var": val_var,
                 "value_node": body_stmt.value,
-                "following_stmts": following_stmts,
+                "following_start": following_start,
                 "enclosing_scope_node": enclosing_scope,
                 "is_async": is_async,
             },
@@ -543,7 +600,7 @@ class CodeAnalyzer:
         self,
         stmt1: ast.AST,
         stmt2: ast.AST,
-        following_stmts: list[ast.AST],
+        following_start: int,
         enclosing_scope: ast.AST,
     ) -> CandidatePattern | None:
         """Detect boolean accumulator loops that can use any()/all()."""
@@ -634,7 +691,7 @@ class CodeAnalyzer:
                 "cond_node": cond_node,
                 "is_any": is_any,
                 "init_val": init_val,
-                "following_stmts": following_stmts,
+                "following_start": following_start,
                 "enclosing_scope_node": enclosing_scope,
                 "is_async": is_async,
             },
@@ -652,18 +709,6 @@ class CodeAnalyzer:
         if not (isinstance(call.func.value, ast.Name) and call.func.value.id == target_var):
             return False
         return len(call.args) == 1 and not call.keywords
-
-    def _detect_identity_compare_recursive(
-        self,
-        node: ast.AST,
-        candidates: list[CandidatePattern],
-        enclosing_scope: ast.AST,
-    ) -> None:
-        """Recursively search for IDENTITY_COMPARE patterns."""
-        if isinstance(node, ast.Compare):
-            self._detect_identity_compare(node, candidates, enclosing_scope)
-        for child in ast.iter_child_nodes(node):
-            self._detect_identity_compare_recursive(child, candidates, enclosing_scope)
 
     def _detect_identity_compare(
         self,

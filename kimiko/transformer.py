@@ -55,7 +55,6 @@ class CodeTransformer:
     """Transforms source code based on safe optimization candidates."""
 
     def __init__(self) -> None:
-        self.analyzer = CodeAnalyzer("")
         self.safety_analyzer = SafetyAnalyzer()
         self.verifier = EquivalenceVerifier()
 
@@ -273,8 +272,8 @@ class CodeTransformer:
         self, source_code: str, file_path: str = "<string>"
     ) -> AnalysisResult:
         """Transform source code by applying all safe AND verified candidates."""
-        self.analyzer = CodeAnalyzer(source_code)
-        candidates = self.analyzer.find_candidates()
+        analyzer = CodeAnalyzer(source_code)
+        candidates = analyzer.find_candidates()
         return self.transform_candidates(source_code, candidates, file_path)
 
     def transform_candidates(
@@ -288,8 +287,6 @@ class CodeTransformer:
         Runs safety analysis, static verification, overlap detection, and
         surgical source edits for the candidates given.
         """
-        self.analyzer = CodeAnalyzer(source_code)
-
         proposals: list[OptimizationProposal] = []
         verified_entries: list[tuple[CandidatePattern, OptimizationProposal]] = []
 
