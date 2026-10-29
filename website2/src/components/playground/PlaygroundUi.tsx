@@ -139,6 +139,7 @@ export function CopyCodeButton({
     <button
       type="button"
       aria-label={copied ? "Copied" : failed ? `${label} failed` : label}
+      aria-live="polite"
       disabled={disabled}
       title={disabled ? disabledTitle : label}
       onClick={async () => {
@@ -164,7 +165,14 @@ export function CopyCodeButton({
       ) : (
         <Copy aria-hidden="true" className="h-3 w-3" />
       )}
-      <span className="hidden sm:inline">{status}</span>
+      <span className={cn(copied || failed ? "inline" : "hidden sm:inline")}>{status}</span>
+      <span className="sr-only" role={failed ? "alert" : "status"}>
+        {copied
+          ? "Copied to clipboard"
+          : failed
+            ? "Copy failed. Clipboard access was unavailable."
+            : ""}
+      </span>
     </button>
   );
 }

@@ -233,8 +233,8 @@ patterns, but API-disabled rules are not available through the Playground.
 | API rule | Description | Example |
 |----------|-------------|---------|
 | `LOOP_TO_COMP` | Convert a list-append loop to a list comprehension | `for x in xs: out.append(x)` → `out = [x for x in xs]` |
-| `DICT_GET` | Replace an if/else key lookup with `dict.get()` | `if k in d: v=d[k] else: v=0` → `v = d.get(k, 0)` |
-| `LIST_TO_SET_IN` | Replace a constant-list membership test with a set literal | `x in [1,2,3]` → `x in {1,2,3}` |
+| `DICT_GET` | Replace an if/else key lookup with `dict.get()` when the mapping and lookup key are statically proven safe | `d = {'a': 1}`; `k = 'a'`; `if k in d: v=d[k] else: v=0` → `v = d.get(k, 0)` |
+| `LIST_TO_SET_IN` | Replace a constant-list membership test with a set literal when the left operand is also a hashable constant | `2 in [1,2,3]` → `2 in {1,2,3}` |
 
 API-disabled rules:
 
@@ -249,12 +249,29 @@ They are rejected explicitly rather than silently ignored.
 
 | Rule | Representative hazards |
 |------|------------------------|
-| `LOOP_TO_COMP` | `SCOPE_LEAK`, `SELF_REFERENCE`, `SIDE_EFFECT_HAZARD` |
-| `DICT_GET` | `EAGER_EVALUATION_HAZARD`, `EXPRESSION_REEVALUATION_HAZARD` |
-| `LIST_TO_SET_IN` | `UNHASHABLE_ELEMENT` |
+| `LOOP_TO_COMP` | `SCOPE_LEAK`, `TARGET_OBSERVABILITY_UNPROVEN`, `SELF_REFERENCE`, `SIDE_EFFECT_HAZARD` |
+| `DICT_GET` | `MAPPING_TYPE_UNPROVEN`, `KEY_BEHAVIOR_UNPROVEN`, `EAGER_EVALUATION_HAZARD`, `EXPRESSION_REEVALUATION_HAZARD` |
+| `LIST_TO_SET_IN` | `UNHASHABLE_LEFT_OPERAND`, `UNHASHABLE_ELEMENT` |
 
 Additional conservative behavior:
 
+- Loop-variable and accumulator checks cover the whole lexical scope, including
+  enclosing handlers/finally blocks, enclosing loops, closures, generator
+  expressions, and dynamic scope inspection. An accumulator is also blocked when
+  a surrounding try/with can continue after an exception and observe a different
+  value.
+- `DICT_GET` requires a direct prior dict-literal binding for the mapping. A bare
+  Name, parameter, import, or arbitrary object is not assumed to be a built-in
+  dict.
+- `DICT_GET` also requires the lookup key and every stored dict-literal key to be
+  provably built-in hashable constants. A Name key is accepted only when a recent
+  direct assignment in the same statement list bound it to such a constant.
+  Custom `__hash__`/`__eq__` methods, unbound keys, and `**mapping` dict literals
+  are blocked because the rewrite changes the number of membership/lookup calls,
+  and those methods can also raise or return inconsistent results.
+- `LIST_TO_SET_IN` requires a hashable constant left operand, not just constant
+  list elements. This avoids new `TypeError`s and custom `__hash__`/`__eq__`
+  behavior.
 - Transformations whose exact source span contains a comment are blocked, so a
   comment is never silently dropped. Comments outside the edited span survive.
 - CRLF/LF line endings and the presence or absence of a final newline are

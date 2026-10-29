@@ -1,7 +1,8 @@
 """Code transformation module.
 
-This module applies verified, semantics-preserving AST rewrites to generate
-transformed code from safe optimization proposals.
+This module applies safety-gated AST rewrites whose generated source passes
+static structural checks. Kimiko does not execute submitted source and does not
+claim a runtime-equivalence proof; ``verified`` is a static-check status only.
 """
 
 import ast
@@ -52,7 +53,7 @@ class _SourceEdit:
 
 
 class CodeTransformer:
-    """Transforms source code based on safe optimization candidates."""
+    """Transforms source using safety-gated, statically checked candidates."""
 
     def __init__(self) -> None:
         self.safety_analyzer = SafetyAnalyzer()
@@ -271,7 +272,11 @@ class CodeTransformer:
     def transform_source(
         self, source_code: str, file_path: str = "<string>"
     ) -> AnalysisResult:
-        """Transform source code by applying all safe AND verified candidates."""
+        """Transform source with candidates that pass safety and static checks.
+
+        ``verified`` means the generated code passed structural/compilation
+        checks. It is not a runtime-equivalence proof.
+        """
         analyzer = CodeAnalyzer(source_code)
         candidates = analyzer.find_candidates()
         return self.transform_candidates(source_code, candidates, file_path)
@@ -285,8 +290,13 @@ class CodeTransformer:
         """Transform source using a caller-supplied, pre-filtered candidate list.
 
         Runs safety analysis, static verification, overlap detection, and
-        surgical source edits for the candidates given.
+        surgical source edits for the candidates given. Invalid source is
+        rejected up front, even when the candidate list is empty, so this entry
+        point behaves consistently with ``transform_source`` and never treats
+        unparsable input as a successful no-op.
         """
+        ast.parse(source_code, filename=file_path)
+
         proposals: list[OptimizationProposal] = []
         verified_entries: list[tuple[CandidatePattern, OptimizationProposal]] = []
 

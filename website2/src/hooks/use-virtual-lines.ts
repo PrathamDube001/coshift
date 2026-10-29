@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useState, type RefObject } from "react";
 
 interface VirtualMetrics {
   scrollTop: number;
@@ -11,6 +11,10 @@ export interface VirtualLineWindow {
   end: number;
   top: number;
   bottom: number;
+  totalHeight: number;
+  offsetFor: (index: number) => number;
+  scrollToOffset: (offset: number) => void;
+  scrollToIndex: (index: number, align?: "start" | "center") => void;
 }
 
 function rowAtOffset(offsets: Float64Array, value: number, count: number): number {
@@ -107,7 +111,7 @@ export function useVirtualLines({
         window.cancelAnimationFrame(frame);
       }
     };
-  }, [containerRef, count, enabled]);
+  }, [containerRef, count, enabled, rowHeightFor]);
 
   const offsets = useMemo(() => {
     const values = new Float64Array(count + 1);
@@ -118,9 +122,67 @@ export function useVirtualLines({
     return values;
   }, [count, metrics.width, rowHeightFor]);
 
+  const offsetFor = useCallback(
+    (index: number) => {
+      if (count === 0) return 0;
+      const clamped = Math.min(Math.max(0, Math.trunc(index)), count);
+      return offsets[clamped] ?? 0;
+    },
+    [count, offsets],
+  );
+
+  const scrollToOffset = useCallback(
+    (offset: number) => {
+      const element = containerRef.current;
+      if (!element) return;
+
+      const maxScroll = Math.max(0, (offsets[count] ?? 0) - element.clientHeight);
+      const next = Math.min(Math.max(0, offset), maxScroll);
+      element.scrollTop = next;
+      setMetrics((current) => {
+        const height = element.clientHeight;
+        const width = element.clientWidth;
+        if (current.scrollTop === next && current.height === height && current.width === width) {
+          return current;
+        }
+        return { scrollTop: next, height, width };
+      });
+    },
+    [containerRef, count, offsets],
+  );
+
+  const scrollToIndex = useCallback(
+    (index: number, align: "start" | "center" = "center") => {
+      if (count === 0) {
+        scrollToOffset(0);
+        return;
+      }
+      const clamped = Math.min(Math.max(0, Math.trunc(index)), count - 1);
+      const rowOffset = offsets[clamped] ?? 0;
+      if (align === "start") {
+        scrollToOffset(rowOffset);
+        return;
+      }
+      const rowHeight = (offsets[clamped + 1] ?? rowOffset) - rowOffset;
+      const viewport = containerRef.current?.clientHeight ?? 0;
+      scrollToOffset(Math.max(0, rowOffset - Math.max(0, (viewport - rowHeight) / 2)));
+    },
+    [containerRef, count, offsets, scrollToOffset],
+  );
+
   return useMemo(() => {
+    const totalHeight = offsets[count] ?? 0;
     if (!enabled || count === 0) {
-      return { start: 0, end: count, top: 0, bottom: 0 };
+      return {
+        start: 0,
+        end: count,
+        top: 0,
+        bottom: 0,
+        totalHeight,
+        offsetFor,
+        scrollToOffset,
+        scrollToIndex,
+      };
     }
 
     const overscanPx = Math.max(240, overscan * 20);
@@ -136,7 +198,21 @@ export function useVirtualLines({
       start,
       end,
       top: offsets[start] ?? 0,
-      bottom: (offsets[count] ?? 0) - (offsets[end] ?? 0),
+      bottom: totalHeight - (offsets[end] ?? 0),
+      totalHeight,
+      offsetFor,
+      scrollToOffset,
+      scrollToIndex,
     };
-  }, [count, enabled, metrics.height, metrics.scrollTop, offsets, overscan]);
+  }, [
+    count,
+    enabled,
+    metrics.height,
+    metrics.scrollTop,
+    offsetFor,
+    offsets,
+    overscan,
+    scrollToIndex,
+    scrollToOffset,
+  ]);
 }

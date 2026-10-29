@@ -119,7 +119,7 @@ class TestVerifyProposalDictGet(TestEquivalenceVerifier):
 
     def test_valid_dict_get(self):
         """Test valid dict.get passes verification."""
-        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
+        source = "d = {'a': 1}\nkey = 'a'\nif key in d:\n    val = d[key]\nelse:\n    val = 0"
         proposal = self._create_proposal(source, RuleID.DICT_GET, "val")
 
         verified, notes = self.verifier.verify_proposal(proposal)
@@ -128,7 +128,7 @@ class TestVerifyProposalDictGet(TestEquivalenceVerifier):
 
     def test_tampered_default_value(self):
         """Test tampered default value is rejected."""
-        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
+        source = "d = {'a': 1}\nkey = 'a'\nif key in d:\n    val = d[key]\nelse:\n    val = 0"
         proposal = self._create_proposal(source, RuleID.DICT_GET, "val")
         # Tamper with default
         proposal.transformed_code = "val = d.get(key, 999)"
@@ -138,7 +138,7 @@ class TestVerifyProposalDictGet(TestEquivalenceVerifier):
 
     def test_tampered_key(self):
         """Test tampered key is rejected."""
-        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
+        source = "d = {'a': 1}\nkey = 'a'\nif key in d:\n    val = d[key]\nelse:\n    val = 0"
         proposal = self._create_proposal(source, RuleID.DICT_GET, "val")
         # Tamper with key
         proposal.transformed_code = "val = d.get(other_key, 0)"
@@ -148,7 +148,7 @@ class TestVerifyProposalDictGet(TestEquivalenceVerifier):
 
     def test_tampered_target_variable(self):
         """Test tampered target variable is rejected."""
-        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
+        source = "d = {'a': 1}\nkey = 'a'\nif key in d:\n    val = d[key]\nelse:\n    val = 0"
         proposal = self._create_proposal(source, RuleID.DICT_GET, "val")
         proposal.transformed_code = "other = d.get(key, 0)"
 
@@ -161,7 +161,7 @@ class TestVerifyProposalListToSetIn(TestEquivalenceVerifier):
 
     def test_valid_list_to_set_in(self):
         """Test valid list to set passes verification."""
-        source = "x in [1, 2, 3]"
+        source = "3 in [1, 2, 3]"
         proposal = self._create_proposal(source, RuleID.LIST_TO_SET_IN, "")
 
         verified, notes = self.verifier.verify_proposal(proposal)
@@ -170,7 +170,7 @@ class TestVerifyProposalListToSetIn(TestEquivalenceVerifier):
 
     def test_list_to_set_in_not_in(self):
         """Test not in variant passes verification."""
-        source = "x not in [1, 2, 3]"
+        source = "3 not in [1, 2, 3]"
         proposal = self._create_proposal(source, RuleID.LIST_TO_SET_IN, "")
 
         verified, notes = self.verifier.verify_proposal(proposal)
@@ -178,10 +178,10 @@ class TestVerifyProposalListToSetIn(TestEquivalenceVerifier):
 
     def test_missing_element_in_set(self):
         """Test missing element in set is rejected."""
-        source = "x in [1, 2, 3]"
+        source = "3 in [1, 2, 3]"
         proposal = self._create_proposal(source, RuleID.LIST_TO_SET_IN, "")
         # Tamper: missing element 3
-        proposal.transformed_code = "x in {1, 2}"
+        proposal.transformed_code = "3 in {1, 2}"
 
         verified, notes = self.verifier.verify_proposal(proposal)
         assert verified is False
@@ -189,19 +189,19 @@ class TestVerifyProposalListToSetIn(TestEquivalenceVerifier):
 
     def test_extra_element_in_set(self):
         """Test extra element in set is rejected."""
-        source = "x in [1, 2, 3]"
+        source = "3 in [1, 2, 3]"
         proposal = self._create_proposal(source, RuleID.LIST_TO_SET_IN, "")
         # Tamper: extra element 4
-        proposal.transformed_code = "x in {1, 2, 3, 4}"
+        proposal.transformed_code = "3 in {1, 2, 3, 4}"
 
         verified, notes = self.verifier.verify_proposal(proposal)
         assert verified is False
 
     def test_invalid_syntax_transformed(self):
         """Test invalid syntax in transformed code is rejected."""
-        source = "x in [1, 2, 3]"
+        source = "3 in [1, 2, 3]"
         proposal = self._create_proposal(source, RuleID.LIST_TO_SET_IN, "")
-        proposal.transformed_code = "x in {1, 2, 3"  # Missing }
+        proposal.transformed_code = "3 in {1, 2, 3"  # Missing }
 
         verified, notes = self.verifier.verify_proposal(proposal)
         assert verified is False
@@ -271,7 +271,7 @@ class TestTransformerIntegration(TestEquivalenceVerifier):
 
     def test_safe_dict_get_verified_and_transformed(self):
         """Test safe dict.get gets verified and transformed."""
-        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
+        source = "d = {'a': 1}\nkey = 'a'\nif key in d:\n    val = d[key]\nelse:\n    val = 0"
         transformer = CodeTransformer()
         result = transformer.transform_source(source)
 
@@ -283,7 +283,7 @@ class TestTransformerIntegration(TestEquivalenceVerifier):
 
     def test_safe_list_to_set_verified_and_transformed(self):
         """Test safe list to set gets verified and transformed."""
-        source = "if x in [1, 2, 3]:\n    pass"
+        source = "if 2 in [1, 2, 3]:\n    pass"
         transformer = CodeTransformer()
         result = transformer.transform_source(source)
 
@@ -291,7 +291,7 @@ class TestTransformerIntegration(TestEquivalenceVerifier):
         prop = result.proposals[0]
         assert prop.is_safe is True
         assert prop.verified is True
-        assert "x in {1, 2, 3}" in result.transformed_source
+        assert "2 in {1, 2, 3}" in result.transformed_source
 
     def test_unsafe_not_transformed(self):
         """Test unsafe code is not transformed."""
@@ -413,7 +413,7 @@ class TestEndToEndRuntimeEquivalence(TestEquivalenceVerifier):
 
     def test_list_to_set_runtime(self):
         """Test list to set runtime equivalence."""
-        source = "x = 2\nif x in [1, 2, 3]:\n    result = True\nelse:\n    result = False"
+        source = "if 2 in [1, 2, 3]:\n    result = True\nelse:\n    result = False"
         transformer = CodeTransformer()
         result = transformer.transform_source(source)
 

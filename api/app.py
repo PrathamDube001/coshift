@@ -92,7 +92,7 @@ class AppliedOptimization(BaseModel):
 
 
 class BlockedOptimization(BaseModel):
-    """A candidate that was rejected by safety, verification, or conflict checks."""
+    """A candidate rejected by safety, static verification, or conflict checks."""
 
     rule: str
     line: int

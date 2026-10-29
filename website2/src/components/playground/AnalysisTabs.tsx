@@ -11,11 +11,13 @@ import {
   Sparkles,
   Upload,
 } from "lucide-react";
-import { useRef, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { UnifiedDiffView } from "@/components/playground/DiffView";
 import { EmptyState, playgroundPanelClass, Spinner } from "@/components/playground/PlaygroundUi";
 import { AnalysisPipeline, SafetyMetrics } from "@/components/playground/SidePanels";
+import { detectLineEnding } from "@/lib/playground/file";
+import type { PlaygroundSearchState } from "@/lib/playground/search";
 import type {
   PlaygroundAnalysisErrorReason,
   PlaygroundAnalysisState,
@@ -109,11 +111,15 @@ function AnalysisTab({
   analysis,
   backendConfigured,
   onAnalyze,
+  pipelineOpen,
+  onPipelineOpenChange,
 }: {
   source: PlaygroundSource | null;
   analysis: PlaygroundAnalysisState;
   backendConfigured: boolean;
   onAnalyze: () => void;
+  pipelineOpen: boolean;
+  onPipelineOpenChange: (open: boolean) => void;
 }) {
   let content: ReactNode;
 
@@ -229,7 +235,11 @@ function AnalysisTab({
   return (
     <div className="space-y-3">
       {content}
-      <details className="group rounded-lg border border-border bg-background/30">
+      <details
+        open={pipelineOpen}
+        onToggle={(event) => onPipelineOpenChange(event.currentTarget.open)}
+        className="group rounded-lg border border-border bg-background/30"
+      >
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground">
           <span className="flex items-center gap-2">
             <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
@@ -257,11 +267,21 @@ function DiffTab({
   analysis,
   proposedCode,
   diff,
+  searchState,
+  onSearchStateChange,
+  initialScrollTop,
+  onScrollTopChange,
+  lineEnding,
 }: {
   source: PlaygroundSource | null;
   analysis: PlaygroundAnalysisState;
   proposedCode: string | null;
   diff: PlaygroundDiffLine[] | null;
+  searchState: PlaygroundSearchState;
+  onSearchStateChange: (state: PlaygroundSearchState) => void;
+  initialScrollTop: number;
+  onScrollTopChange: (scrollTop: number) => void;
+  lineEnding: string;
 }) {
   if (!source) {
     return (
@@ -317,7 +337,16 @@ function DiffTab({
     );
   }
 
-  return <UnifiedDiffView diff={diff} />;
+  return (
+    <UnifiedDiffView
+      diff={diff}
+      searchState={searchState}
+      onSearchStateChange={onSearchStateChange}
+      initialScrollTop={initialScrollTop}
+      onScrollTopChange={onScrollTopChange}
+      lineEnding={lineEnding}
+    />
+  );
 }
 
 function FindingRow({ finding }: { finding: PlaygroundFinding }) {
@@ -527,6 +556,18 @@ export function AnalysisTabs({
   onToggleOpen: () => void;
 }) {
   const tabRefs = useRef<Partial<Record<PlaygroundTabId, HTMLButtonElement | null>>>({});
+  const [pipelineOpen, setPipelineOpen] = useState(false);
+  const [diffSearch, setDiffSearch] = useState<PlaygroundSearchState>({
+    query: "",
+    activeIndex: 0,
+  });
+  const diffScrollTop = useRef(0);
+  const diffLineEnding = useMemo(() => detectLineEnding(source?.content), [source?.content]);
+
+  useEffect(() => {
+    setDiffSearch({ query: "", activeIndex: 0 });
+    diffScrollTop.current = 0;
+  }, [diff]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
@@ -556,12 +597,26 @@ export function AnalysisTabs({
           analysis={analysis}
           backendConfigured={backendConfigured}
           onAnalyze={onAnalyze}
+          pipelineOpen={pipelineOpen}
+          onPipelineOpenChange={setPipelineOpen}
         />
       );
     }
     if (tab === "diff") {
       return (
-        <DiffTab source={source} analysis={analysis} proposedCode={proposedCode} diff={diff} />
+        <DiffTab
+          source={source}
+          analysis={analysis}
+          proposedCode={proposedCode}
+          diff={diff}
+          searchState={diffSearch}
+          onSearchStateChange={setDiffSearch}
+          initialScrollTop={diffScrollTop.current}
+          onScrollTopChange={(scrollTop) => {
+            diffScrollTop.current = scrollTop;
+          }}
+          lineEnding={diffLineEnding}
+        />
       );
     }
     if (tab === "safety") {

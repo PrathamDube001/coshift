@@ -21,6 +21,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 
 import { UnifiedDiffView } from "@/components/playground/DiffView";
+import { CodeSearchBar } from "@/components/playground/CodeSearch";
 import {
   CopyCodeButton,
   DownloadCodeButton,
@@ -29,7 +30,13 @@ import {
   StatusPill,
 } from "@/components/playground/PlaygroundUi";
 import { CodeSurface } from "@/components/playground/SourceCode";
-import { proposedFileName } from "@/lib/playground/file";
+import { proposedFileName, splitCodeLines, detectLineEnding } from "@/lib/playground/file";
+import {
+  clampSearchIndex,
+  findLineMatches,
+  moveSearchIndex,
+  type PlaygroundSearchState,
+} from "@/lib/playground/search";
 import type {
   PlaygroundAnalysisErrorReason,
   PlaygroundAnalysisState,
@@ -211,6 +218,24 @@ function CodePanel({
   containerRef: Ref<HTMLDivElement>;
   onScroll: () => void;
 }) {
+  const lines = useMemo(() => (code === null ? [] : splitCodeLines(code)), [code]);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
+  const matches = useMemo(() => findLineMatches(lines, searchQuery), [lines, searchQuery]);
+  const safeSearchIndex = clampSearchIndex(activeSearchIndex, matches.length);
+  const activeSearchLine = matches[safeSearchIndex] ?? null;
+  const findLabel = `Find in ${title.toLocaleLowerCase()}`;
+
+  useEffect(() => {
+    setSearchQuery("");
+    setActiveSearchIndex(0);
+  }, [code]);
+
+  const handleSearchQueryChange = (nextQuery: string) => {
+    setSearchQuery(nextQuery);
+    setActiveSearchIndex(0);
+  };
+
   return (
     <section
       aria-labelledby={id}
@@ -236,6 +261,23 @@ function CodePanel({
           {actions}
         </div>
       </div>
+      {code !== null ? (
+        <div className="flex min-h-9 shrink-0 items-center border-b border-border bg-background/35 px-2 py-1">
+          <CodeSearchBar
+            query={searchQuery}
+            onQueryChange={handleSearchQueryChange}
+            matchCount={matches.length}
+            activeIndex={safeSearchIndex}
+            onPrevious={() =>
+              setActiveSearchIndex((index) => moveSearchIndex(index, matches.length, -1))
+            }
+            onNext={() =>
+              setActiveSearchIndex((index) => moveSearchIndex(index, matches.length, 1))
+            }
+            label={findLabel}
+          />
+        </div>
+      ) : null}
       <CodeSurface
         code={code}
         label={`${title}, read-only code viewer`}
@@ -247,6 +289,8 @@ function CodePanel({
         fontSize={fontSize}
         containerRef={containerRef}
         onScroll={onScroll}
+        searchMatchLines={matches}
+        activeSearchLine={activeSearchLine}
       />
     </section>
   );
@@ -331,6 +375,11 @@ function MobileDiffPane({
   diff,
   active,
   heightClassName,
+  searchState,
+  onSearchStateChange,
+  initialScrollTop,
+  onScrollTopChange,
+  lineEnding,
 }: {
   source: PlaygroundSource | null;
   analysis: PlaygroundAnalysisState;
@@ -338,6 +387,11 @@ function MobileDiffPane({
   diff: PlaygroundDiffLine[] | null;
   active: boolean;
   heightClassName: string;
+  searchState: PlaygroundSearchState;
+  onSearchStateChange: (state: PlaygroundSearchState) => void;
+  initialScrollTop: number;
+  onScrollTopChange: (scrollTop: number) => void;
+  lineEnding: string;
 }) {
   let content: ReactNode;
   if (!active) {
@@ -375,7 +429,15 @@ function MobileDiffPane({
   } else {
     content = (
       <div className="p-3 sm:p-4">
-        <UnifiedDiffView diff={diff} maxHeightClassName="max-h-none" />
+        <UnifiedDiffView
+          diff={diff}
+          maxHeightClassName="max-h-none"
+          searchState={searchState}
+          onSearchStateChange={onSearchStateChange}
+          initialScrollTop={initialScrollTop}
+          onScrollTopChange={onScrollTopChange}
+          lineEnding={lineEnding}
+        />
       </div>
     );
   }
@@ -439,6 +501,17 @@ export function CodeWorkspace({
   const [syncScroll, setSyncScroll] = useState(true);
   const [mobileView, setMobileView] = useState<MobileView>("original");
   const [focusMode, setFocusMode] = useState(false);
+  const [mobileDiffSearch, setMobileDiffSearch] = useState<PlaygroundSearchState>({
+    query: "",
+    activeIndex: 0,
+  });
+  const mobileDiffScrollTop = useRef(0);
+  const diffLineEnding = useMemo(() => detectLineEnding(source?.content), [source?.content]);
+
+  useEffect(() => {
+    setMobileDiffSearch({ query: "", activeIndex: 0 });
+    mobileDiffScrollTop.current = 0;
+  }, [diff]);
 
   const originalRef = useRef<HTMLDivElement>(null);
   const proposedRef = useRef<HTMLDivElement>(null);
@@ -853,6 +926,13 @@ export function CodeWorkspace({
           diff={diff}
           active={mobileView === "diff"}
           heightClassName={codeHeightClassName}
+          searchState={mobileDiffSearch}
+          onSearchStateChange={setMobileDiffSearch}
+          initialScrollTop={mobileDiffScrollTop.current}
+          onScrollTopChange={(scrollTop) => {
+            mobileDiffScrollTop.current = scrollTop;
+          }}
+          lineEnding={diffLineEnding}
         />
       </div>
 
@@ -865,6 +945,12 @@ export function CodeWorkspace({
         {!wrap && source ? (
           <p className="font-mono text-[10px] text-muted-foreground/80">
             Long lines scroll horizontally. Enable Wrap to fit them.
+          </p>
+        ) : null}
+        {source && source.lineCount > 500 ? (
+          <p className="text-[10px] leading-relaxed text-muted-foreground">
+            Large files are virtualized. Find and Copy cover the complete content; text selection
+            covers the rows currently mounted.
           </p>
         ) : null}
       </div>

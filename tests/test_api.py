@@ -29,6 +29,8 @@ MIXED_CODE = (
     "result = []\n"
     "for x in items:\n"
     "    result.append(x * 2)\n"
+    "d = {'a': 1}\n"
+    "key = 'a'\n"
     "if key in d:\n"
     "    val = d[key]\n"
     "else:\n"
@@ -108,13 +110,15 @@ class TestAnalyzeEndpoint:
         assert body["blocked"] == []
 
     def test_applies_dict_get(self):
-        code = "if key in d:\n    val = d[key]\nelse:\n    val = 0\n"
+        code = "d = {'a': 1}\nkey = 'a'\nif key in d:\n    val = d[key]\nelse:\n    val = 0\n"
         body = client.post("/api/analyze", json={"code": code}).json()
         assert "val = d.get(key, 0)" in body["transformed_code"]
         assert body["applied"][0]["rule"] == "DICT_GET"
 
     def test_dict_literal_default_returns_a_result_not_a_500(self):
         code = (
+            "d = {'a': 1}\n"
+            "key = 'a'\n"
             "if key in d:\n"
             "    val = d[key]\n"
             "else:\n"
@@ -131,7 +135,7 @@ class TestAnalyzeEndpoint:
             "result = []\n"
             "for x in items:\n"
             "    result.append(x * 2)\n"
-            "if z in [1, 2, 3]:\n"
+            "if 3 in [1, 2, 3]:\n"
             "    pass\n"
         )
         body = client.post(
@@ -142,7 +146,7 @@ class TestAnalyzeEndpoint:
         assert [entry["rule"] for entry in body["applied"]] == ["LIST_TO_SET_IN"]
         # The disabled loop rule must not be applied.
         assert "for x in items:" in body["transformed_code"]
-        assert "z in {1, 2, 3}" in body["transformed_code"]
+        assert "3 in {1, 2, 3}" in body["transformed_code"]
 
     def test_empty_enabled_rules_applies_nothing(self):
         body = client.post(
@@ -211,6 +215,53 @@ class TestAnalyzeEndpoint:
         assert blocked["hazard"] == "SCOPE_LEAK"
         assert "x" in blocked["description"]
 
+    def test_unproven_mapping_is_blocked_without_changing_source(self):
+        code = (
+            "d = CustomMapping()\n"
+            "if key in d:\n"
+            "    val = d[key]\n"
+            "else:\n"
+            "    val = 0\n"
+        )
+        body = client.post("/api/analyze", json={"code": code}).json()
+
+        assert body["applied"] == []
+        assert body["transformed_code"] == code
+        assert body["blocked"][0]["rule"] == "DICT_GET"
+        assert body["blocked"][0]["hazard"] == "MAPPING_TYPE_UNPROVEN"
+
+    def test_unknown_membership_left_operand_is_blocked(self):
+        code = "if x in [1, 2, 3]:\n    pass\n"
+        body = client.post("/api/analyze", json={"code": code}).json()
+
+        assert body["applied"] == []
+        assert body["transformed_code"] == code
+        assert body["blocked"][0]["rule"] == "LIST_TO_SET_IN"
+        assert body["blocked"][0]["hazard"] == "UNHASHABLE_LEFT_OPERAND"
+
+    def test_custom_key_behavior_is_blocked_without_changing_source(self):
+        code = (
+            "class Key:\n"
+            "    def __hash__(self):\n"
+            "        return 1\n"
+            "\n"
+            "    def __eq__(self, other):\n"
+            "        return self is other\n"
+            "\n"
+            "key = Key()\n"
+            "d = {'a': 1}\n"
+            "if key in d:\n"
+            "    val = d[key]\n"
+            "else:\n"
+            "    val = 0\n"
+        )
+        body = client.post("/api/analyze", json={"code": code}).json()
+
+        assert body["applied"] == []
+        assert body["transformed_code"] == code
+        assert body["blocked"][0]["rule"] == "DICT_GET"
+        assert body["blocked"][0]["hazard"] == "KEY_BEHAVIOR_UNPROVEN"
+
     def test_mixed_safe_and_blocked(self):
         body = client.post("/api/analyze", json={"code": MIXED_CODE}).json()
         applied_rules = {entry["rule"] for entry in body["applied"]}
@@ -236,7 +287,7 @@ class TestAnalyzeEndpoint:
         code = (
             "result = []\n"
             "for x in items:\n"
-            "    if x in [1, 2, 3]:\n"
+            "    if 3 in [1, 2, 3]:\n"
             "        result.append(x)\n"
         )
         body = client.post("/api/analyze", json={"code": code}).json()

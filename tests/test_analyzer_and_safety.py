@@ -278,6 +278,253 @@ for y in [x]:  # uses x from previous loop
             scope_leaks = [h for h in hazards if h.hazard_type == "SCOPE_LEAK"]
             assert len(scope_leaks) >= 1
 
+    def test_scope_leak_inside_enclosing_except_handler(self):
+        source = """try:
+    result = []
+    for item in values:
+        result.append(item)
+except Exception:
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_scope_leak_inside_enclosing_finally(self):
+        source = """try:
+    result = []
+    for item in values:
+        result.append(item)
+finally:
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_scope_leak_after_enclosing_if(self):
+        source = """if enabled:
+    result = []
+    for item in values:
+        result.append(item)
+print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_scope_leak_inside_enclosing_with(self):
+        source = """with context:
+    result = []
+    for item in values:
+        result.append(item)
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_scope_leak_from_prior_closure(self):
+        source = """def before():
+    return item
+result = []
+for item in values:
+    result.append(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_closure_with_local_parameter_does_not_leak(self):
+        source = """def before(item):
+    return item
+result = []
+for item in values:
+    result.append(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert hazards == []
+
+    def test_scope_leak_nested_candidate_in_outer_loop(self):
+        source = """for outer in outers:
+    if enabled:
+        result = []
+        for item in values:
+            result.append(item)
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_scope_leak_when_outer_loop_reuses_inner_variable_name(self):
+        source = """for item in outers:
+    result = []
+    for item in values:
+        result.append(item)
+    print(item)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_dynamic_locals_can_observe_loop_variable(self):
+
+        source = """result = []
+for item in values:
+    result.append(item)
+print(locals())"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_aliased_dynamic_scope_builtin_can_observe_loop_variable(self):
+        source = """result = []
+for item in values:
+    result.append(item)
+observe = locals
+print(observe())"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_imported_dynamic_scope_builtin_can_observe_loop_variable(self):
+        source = """from builtins import globals as observe
+result = []
+for item in values:
+    result.append(item)
+print(observe()["item"])"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_dynamic_globals_in_nested_function_can_observe_loop_variable(self):
+        source = """result = []
+for item in values:
+    result.append(item)
+def observe():
+    return globals()["item"]"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_dynamic_dir_can_observe_loop_variable(self):
+        source = """result = []
+for item in values:
+    result.append(item)
+print(dir())"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_augmented_assignment_observes_loop_variable(self):
+        source = """item = 'prior'
+result = []
+for item in values:
+    result.append(item)
+item += '!'"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(hazard.hazard_type == "SCOPE_LEAK" for hazard in hazards)
+
+    def test_exception_visible_target_in_handler(self):
+        source = """result = ['prior']
+try:
+    result = []
+    for item in boom():
+        result.append(item)
+except Exception:
+    print(result)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_OBSERVABILITY_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_exception_visible_target_during_partial_element_evaluation(self):
+        source = """result = ['prior']
+try:
+    result = []
+    for item in values:
+        result.append(1 / item)
+except ZeroDivisionError:
+    print(result)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_OBSERVABILITY_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_exception_visible_target_on_append_failure(self):
+        source = """result = ['prior']
+try:
+    result = []
+    for item in values:
+        result.append(item)
+except MemoryError:
+    print(result)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_OBSERVABILITY_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_exception_visible_target_in_finally(self):
+        source = """try:
+    result = []
+    for item in values:
+        result.append(item)
+finally:
+    print(result)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_OBSERVABILITY_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_exception_visible_target_after_enclosing_with(self):
+        source = """with context:
+    result = []
+    for item in values:
+        result.append(item)
+print(result)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_OBSERVABILITY_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_exception_visible_target_captured_by_closure(self):
+        source = """result = []
+for item in values:
+    result.append(item)
+def later():
+    return result"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_OBSERVABILITY_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_normal_flow_target_use_is_allowed(self):
+        source = """result = []
+for item in values:
+    result.append(item)
+print(result)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert hazards == []
+
+    def test_target_and_loop_variable_conflict(self):
+        source = """result = []
+for result in values:
+    result.append(1)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_LOOP_VARIABLE_CONFLICT"
+            for hazard in hazards
+        )
+
     def test_self_reference_target_in_condition(self):
         """Test SELF_REFERENCE when target list checked in condition."""
         source = """unique = []
@@ -343,9 +590,243 @@ for x in items:
 class TestSafetyDictGet:
     """Safety tests for DICT_GET rule."""
 
+    def test_unproven_mapping_assigned_by_call_is_blocked(self):
+        source = """d = CustomMapping()
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "MAPPING_TYPE_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_parameter_mapping_is_blocked(self):
+        source = """def lookup(d, key):
+    if key in d:
+        val = d[key]
+    else:
+        val = 0
+    return val"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "MAPPING_TYPE_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_custom_key_hash_and_equality_are_blocked(self):
+        source = """class Key:
+    def __init__(self):
+        self.hash_calls = 0
+
+    def __hash__(self):
+        self.hash_calls += 1
+        return 1
+
+    def __eq__(self, other):
+        return self is other
+
+key = Key()
+d = {'a': 1}
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "KEY_BEHAVIOR_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_custom_key_hash_exception_is_blocked(self):
+        source = """class Key:
+    def __hash__(self):
+        raise RuntimeError('hash failed')
+
+key = Key()
+d = {'a': 1}
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "KEY_BEHAVIOR_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_custom_stored_dict_key_is_blocked(self):
+        source = """class Key:
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        return False
+
+d = {Key(): 1}
+if 'a' in d:
+    val = d['a']
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "KEY_BEHAVIOR_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_dict_unpacking_makes_key_behavior_unproven(self):
+        source = """base = {'a': 1}
+d = {**base}
+if 'a' in d:
+    val = d['a']
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "KEY_BEHAVIOR_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_unbound_key_is_blocked(self):
+        source = """d = {'a': 1}
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "KEY_BEHAVIOR_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_key_bound_to_nonconstant_is_blocked(self):
+        source = """d = {'a': 1}
+key = make_key()
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "KEY_BEHAVIOR_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_key_bound_to_constant_is_safe(self):
+        source = """d = {'a': 1}
+key = 'a'
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert hazards == []
+
+    def test_constant_key_present_and_missing_are_safe(self):
+        for key_literal in ("'a'", "'b'"):
+            source = f"""d = {{'a': 1}}
+if {key_literal} in d:
+    val = d[{key_literal}]
+else:
+    val = 0"""
+            candidates = CodeAnalyzer(source).find_candidates()
+            hazards = SafetyAnalyzer().check_candidate(candidates[0])
+            assert hazards == []
+
+    def test_rebound_mapping_is_blocked(self):
+        source = """d = {}
+d = CustomMapping()
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "MAPPING_TYPE_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_intervening_call_blocks_mapping_proof(self):
+        source = """d = {'a': 1}
+rebind_global_d()
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "MAPPING_TYPE_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_intervening_call_assignment_blocks_mapping_proof(self):
+        source = """d = {'a': 1}
+key = make_key()
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "MAPPING_TYPE_UNPROVEN"
+            for hazard in hazards
+        )
+
+    def test_pure_intervening_binding_keeps_mapping_proof(self):
+        source = """d = {'a': 1}
+key = 'a'
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert hazards == []
+
+    def test_set_default_with_unhashable_element_is_blocked(self):
+        source = """d = {}
+if key in d:
+    val = d[key]
+else:
+    val = {[]}"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "EAGER_EVALUATION_HAZARD"
+            for hazard in hazards
+        )
+
+    def test_dict_default_with_unhashable_key_is_blocked(self):
+        source = """d = {}
+if key in d:
+    val = d[key]
+else:
+    val = {[]: 1}"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "EAGER_EVALUATION_HAZARD"
+            for hazard in hazards
+        )
+
     def test_safe_dict_get_constant_default(self):
         """Test safe dict.get with constant default."""
-        source = """if key in d:
+        source = """d = {'a': 1}
+key = 'a'
+if key in d:
     val = d[key]
 else:
     val = 0"""
@@ -357,7 +838,9 @@ else:
 
     def test_safe_dict_get_empty_list_default(self):
         """Test safe dict.get with empty list default."""
-        source = """if key in d:
+        source = """d = {'a': 1}
+key = 'a'
+if key in d:
     val = d[key]
 else:
     val = []"""
@@ -367,9 +850,10 @@ else:
         hazards = safety.check_candidate(candidates[0])
         assert len(hazards) == 0
 
-    def test_safe_dict_get_simple_name_default(self):
-        """Test safe dict.get with simple variable default."""
-        source = """if key in d:
+    def test_unsafe_dict_get_simple_name_default(self):
+        """An unbound Name default is unsafe because .get() evaluates it eagerly."""
+        source = """d = {'a': 1}
+if key in d:
     val = d[key]
 else:
     val = default_val"""
@@ -377,7 +861,10 @@ else:
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert any(
+            hazard.hazard_type == "EAGER_EVALUATION_HAZARD"
+            for hazard in hazards
+        )
 
     def test_eager_evaluation_function_call(self):
         """Test EAGER_EVALUATION_HAZARD with function call default."""
@@ -452,9 +939,60 @@ else:
 class TestSafetyListToSetIn:
     """Safety tests for LIST_TO_SET_IN rule."""
 
-    def test_safe_hashable_constants(self):
-        """Test safe conversion with hashable constants."""
+    def test_unknown_left_operand_is_blocked(self):
         source = """if x in [1, 2, 3]:
+    pass"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "UNHASHABLE_LEFT_OPERAND"
+            for hazard in hazards
+        )
+
+    def test_unhashable_left_operand_is_blocked(self):
+        source = """if [] in [1, 2, 3]:
+    pass"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "UNHASHABLE_LEFT_OPERAND"
+            for hazard in hazards
+        )
+
+    def test_custom_hash_and_equality_left_operand_is_blocked(self):
+        source = """class Weird:
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        return False
+
+w = Weird()
+if w in [1, 2, 3]:
+    pass"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "UNHASHABLE_LEFT_OPERAND"
+            for hazard in hazards
+        )
+
+    def test_duplicate_constants_are_safe_with_constant_left(self):
+        source = """if 2 in [1, 2, 2, 3]:
+    pass"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert hazards == []
+
+    def test_empty_list_membership_is_not_candidate(self):
+        source = """if 2 in []:
+    pass"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        assert candidates == []
+
+    def test_safe_hashable_constants(self):
+        """Test safe conversion with a hashable constant left operand."""
+        source = """if 2 in [1, 2, 3]:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
@@ -464,7 +1002,7 @@ class TestSafetyListToSetIn:
 
     def test_safe_string_constants(self):
         """Test safe conversion with string constants."""
-        source = """if x in ['a', 'b', 'c']:
+        source = """if 'a' in ['a', 'b', 'c']:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
@@ -474,7 +1012,7 @@ class TestSafetyListToSetIn:
 
     def test_safe_tuple_of_constants(self):
         """Test safe conversion with tuples of constants."""
-        source = """if x in [(1, 2), (3, 4), (5, 6)]:
+        source = """if (1, 2) in [(1, 2), (3, 4), (5, 6)]:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
@@ -577,6 +1115,8 @@ for y in items:
 print(y)
 
 # Safe dict get
+d = {'a': 1}
+key = 'a'
 if key in d:
     val = d[key]
 else:
@@ -589,7 +1129,7 @@ else:
     val2 = expensive()
 
 # Safe list to set
-if z in [1, 2, 3]:
+if 3 in [1, 2, 3]:
     pass
 
 # Unsafe list to set (unhashable)
@@ -893,6 +1433,20 @@ print(x)"""
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
         assert any(h.hazard_type == "SCOPE_LEAK" for h in hazards)
+
+    def test_set_comp_exception_visible_target(self):
+        source = """try:
+    s = set()
+    for x in items:
+        s.add(x)
+except Exception:
+    print(s)"""
+        candidates = CodeAnalyzer(source).find_candidates()
+        hazards = SafetyAnalyzer().check_candidate(candidates[0])
+        assert any(
+            hazard.hazard_type == "TARGET_OBSERVABILITY_UNPROVEN"
+            for hazard in hazards
+        )
 
     def test_set_comp_self_reference(self):
         """Test SELF_REFERENCE with set comprehension."""

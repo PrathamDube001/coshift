@@ -25,6 +25,36 @@ export function splitCodeLines(code: string): string[] {
   return code.split(/\r\n|\n|\r/);
 }
 
+/**
+ * Picks the dominant line ending from source text. Diff rows are rendered as
+ * individual lines, so the original ending is restored when the complete diff
+ * is copied to the clipboard.
+ */
+export function detectLineEnding(text: string | null | undefined): "\r\n" | "\n" | "\r" {
+  if (!text) return "\n";
+
+  let crlf = 0;
+  let lf = 0;
+  let cr = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 13) {
+      if (text.charCodeAt(index + 1) === 10) {
+        crlf += 1;
+        index += 1;
+      } else {
+        cr += 1;
+      }
+    } else if (code === 10) {
+      lf += 1;
+    }
+  }
+
+  if (crlf >= lf && crlf >= cr && crlf > 0) return "\r\n";
+  if (cr > lf && cr > 0) return "\r";
+  return "\n";
+}
+
 export function proposedFileName(originalName: string): string {
   const stem = displayFileName(originalName)
     .replace(/\.py$/i, "")

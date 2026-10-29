@@ -93,7 +93,7 @@ class TestCLICheck:
 
         assert exit_code == 0
         assert "BLOCKED" not in stdout
-        assert "Blocked / Unverified Proposals" not in stdout
+        assert "Blocked / Not Statically Verified Proposals" not in stdout
 
     def test_check_no_diff_flag(self, tmp_path: Path):
         """Test check with --no-diff flag."""
@@ -163,7 +163,7 @@ class TestCLIDiff:
         exit_code, stdout, stderr = run_cli(["diff", str(file_path)])
 
         assert exit_code == 0
-        assert "No safe optimizations found." in stdout
+        assert "No safety-gated optimizations found." in stdout
 
     def test_diff_directory(self, tmp_path: Path):
         """Test diff on directory."""
@@ -234,7 +234,7 @@ class TestCLIApply:
 
         assert exit_code == 0
         assert "Applied 1 optimization(s)" in stdout
-        assert "Skipped 1 unsafe/unverified candidate(s)" in stdout
+        assert "Skipped 1 blocked/not statically verified candidate(s)" in stdout
 
         new_content = file_path.read_text()
         # Safe one transformed
@@ -444,8 +444,10 @@ class TestCLIEndToEnd:
         """Test file with all three rule types."""
         source = (
             "result = []\nfor x in items:\n    result.append(x * 2)\n"
+            "d = {'a': 1}\n"
+            "key = 'a'\n"
             "if key in d:\n    val = d[key]\nelse:\n    val = 0\n"
-            "if z in [1, 2, 3]:\n    pass"
+            "if 3 in [1, 2, 3]:\n    pass"
         )
         file_path = tmp_path / "all_rules.py"
         file_path.write_text(source)
@@ -462,8 +464,10 @@ class TestCLIEndToEnd:
         """Test applying all three rules."""
         source = (
             "result = []\nfor x in items:\n    result.append(x * 2)\n"
+            "d = {'a': 1}\n"
+            "key = 'a'\n"
             "if key in d:\n    val = d[key]\nelse:\n    val = 0\n"
-            "if z in [1, 2, 3]:\n    pass"
+            "if 3 in [1, 2, 3]:\n    pass"
         )
         file_path = tmp_path / "all_rules.py"
         file_path.write_text(source)
@@ -476,7 +480,7 @@ class TestCLIEndToEnd:
         new_content = file_path.read_text()
         assert "result = [x * 2 for x in items]" in new_content
         assert "val = d.get(key, 0)" in new_content
-        assert "z in {1, 2, 3}" in new_content
+        assert "3 in {1, 2, 3}" in new_content
 
     def test_apply_preserves_unsafe(self, tmp_path: Path):
         """Test that unsafe patterns are preserved when applying."""
@@ -527,7 +531,7 @@ class TestCLIDirectoryScanning:
         assert exit_code == 0
         assert "Directory Scan Summary" in stdout
         assert "Files scanned: 2" in stdout
-        assert "Total safe optimizations found: 1" in stdout
+        assert "Total safety-gated optimizations found: 1" in stdout
         assert "Total hazards blocked: 1" in stdout
         assert "Bug Report:" in stdout
         assert "No errors" in stdout
@@ -578,7 +582,7 @@ class TestCLIDirectoryScanning:
         assert exit_code == 0
         assert "=== Scanning: safe.py ===" in stdout
         assert "Directory Scan Summary" in stdout
-        assert "Total safe optimizations found: 1" in stdout
+        assert "Total safety-gated optimizations found: 1" in stdout
 
     def test_apply_directory_prints_summary(self, tmp_path: Path):
         """The apply command reports total optimizations applied."""

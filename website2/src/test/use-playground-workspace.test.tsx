@@ -163,6 +163,58 @@ describe("usePlaygroundWorkspace", () => {
     expect(hook.current.source?.name).toBe("replacement.py");
   });
 
+  it("ignores a late result after a 10,000-line source is replaced", async () => {
+    let resolveAnalysis!: (value: PlaygroundAnalysisResult) => void;
+    mocks.analyzePlaygroundSource.mockReturnValue(
+      new Promise<PlaygroundAnalysisResult>((resolve) => {
+        resolveAnalysis = resolve;
+      }),
+    );
+
+    const largeContent = Array.from(
+      { length: 10_000 },
+      (_, index) => `value_${index} = ${index}`,
+    ).join("\n");
+    const largeSource: PlaygroundSource = {
+      name: "large.py",
+      size: largeContent.length,
+      content: largeContent,
+      lineCount: 10_000,
+    };
+    mocks.readPythonFile.mockResolvedValueOnce(largeSource);
+    const { result: hook } = renderHook(() => usePlaygroundWorkspace());
+    await act(async () => {
+      await hook.current.selectFile(new File([largeContent], "large.py"));
+    });
+    expect(hook.current.source?.lineCount).toBe(10_000);
+
+    act(() => {
+      void hook.current.analyze();
+    });
+    expect(hook.current.analysis.status).toBe("analyzing");
+
+    const replacement: PlaygroundSource = {
+      ...SOURCE,
+      name: "replacement.py",
+      content: "result = [x for x in items]\n",
+    };
+    mocks.readPythonFile.mockResolvedValueOnce(replacement);
+    await act(async () => {
+      await hook.current.selectFile(new File([replacement.content], replacement.name));
+    });
+
+    const signal = mocks.analyzePlaygroundSource.mock.calls[0]?.[1]?.signal as
+      AbortSignal | undefined;
+    expect(signal?.aborted).toBe(true);
+    expect(hook.current.analysis.status).toBe("idle");
+
+    await act(async () => {
+      resolveAnalysis(result());
+    });
+    expect(hook.current.analysis.status).toBe("idle");
+    expect(hook.current.source?.name).toBe("replacement.py");
+  });
+
   it("does not submit duplicate analysis requests while one is pending", async () => {
     let resolveAnalysis!: (value: PlaygroundAnalysisResult) => void;
     mocks.analyzePlaygroundSource.mockReturnValue(

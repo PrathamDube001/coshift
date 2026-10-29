@@ -6,7 +6,17 @@ candidate patterns that could be optimized.
 
 import ast
 import textwrap
+from dataclasses import dataclass
+
 from kimiko.models import CandidatePattern, RuleID
+
+# ``ast.TryStar`` only exists on Python 3.11+, while the project supports 3.10.
+_TRY_TYPES = (ast.Try, getattr(ast, "TryStar", ast.Try))
+_TRY_WITH_TYPES = _TRY_TYPES + (ast.With, ast.AsyncWith)
+_SCOPE_INSPECTION_BUILTINS = frozenset(
+    {"locals", "globals", "eval", "exec", "dir", "vars"}
+)
+_SCOPE_INSPECTION_NAMES = _SCOPE_INSPECTION_BUILTINS | {"builtins", "__builtins__"}
 
 
 def _target_names(target: ast.AST) -> frozenset[str]:
@@ -83,6 +93,591 @@ class _ScopeUsageIndex:
         return self._last_load.get(name, -1) >= start
 
 
+def _argument_nodes(arguments: ast.arguments) -> tuple[ast.arg, ...]:
+    """Return every argument node, including variadic and keyword-only args."""
+    nodes: list[ast.arg] = []
+    nodes.extend(arguments.posonlyargs)
+    nodes.extend(arguments.args)
+    nodes.extend(arguments.kwonlyargs)
+    if arguments.vararg is not None:
+        nodes.append(arguments.vararg)
+    if arguments.kwarg is not None:
+        nodes.append(arguments.kwarg)
+    return tuple(nodes)
+
+
+def _function_bindings(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return names bound locally, declared global, and declared nonlocal.
+
+    The local-name result is intentionally an under-approximation. Missing a
+    local binding only makes the scope observation check more conservative.
+    Comprehension targets are excluded because they bind the comprehension
+    scope, not the containing function; assignment expressions inside a
+    comprehension still bind the containing scope.
+    """
+    local_names: set[str] = {
+        argument.arg for argument in _argument_nodes(node.args)
+    }
+    declared_global: set[str] = set()
+    declared_nonlocal: set[str] = set()
+
+    def collect_named_expressions(current: ast.AST) -> None:
+        if isinstance(
+            current,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+        ):
+            return
+        if isinstance(current, ast.NamedExpr) and isinstance(
+            current.target, ast.Name
+        ):
+            local_names.add(current.target.id)
+        for child in ast.iter_child_nodes(current):
+            collect_named_expressions(child)
+
+    if isinstance(node, ast.Lambda):
+        collect_named_expressions(node.body)
+        return (
+            frozenset(local_names - declared_global - declared_nonlocal),
+            frozenset(declared_global),
+            frozenset(declared_nonlocal),
+        )
+
+    def collect(current: ast.AST) -> None:
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_names.add(current.name)
+            return
+        if isinstance(current, ast.ClassDef):
+            local_names.add(current.name)
+            return
+        if isinstance(current, ast.Lambda):
+            return
+        if isinstance(
+            current, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+        ):
+            collect_named_expressions(current)
+            return
+        if isinstance(current, ast.Global):
+            declared_global.update(current.names)
+            return
+        if isinstance(current, ast.Nonlocal):
+            declared_nonlocal.update(current.names)
+            return
+        if isinstance(current, ast.ExceptHandler) and current.name:
+            local_names.add(current.name)
+        if isinstance(current, ast.Name) and isinstance(
+            current.ctx, (ast.Store, ast.Del)
+        ):
+            local_names.add(current.id)
+        if isinstance(current, (ast.Import, ast.ImportFrom)):
+            for alias in current.names:
+                local_names.add(alias.asname or alias.name.split(".")[0])
+        for child in ast.iter_child_nodes(current):
+            collect(child)
+
+    for statement in node.body:
+        collect(statement)
+    return (
+        frozenset(local_names - declared_global - declared_nonlocal),
+        frozenset(declared_global),
+        frozenset(declared_nonlocal),
+    )
+
+
+@dataclass(frozen=True)
+class _ScopeOccurrence:
+    """One observable name use in a lexical scope."""
+
+    node: ast.Name
+    in_closure: bool
+    enclosing_try_with: tuple[ast.AST, ...]
+    shadowing_scopes: tuple[ast.AST, ...]
+    is_delete: bool = False
+
+
+class _ScopeObservationIndex:
+    """Index unshadowed name observations for one lexical scope.
+
+    This is deliberately conservative. It records loads and deletions outside
+    nested function locals, treats nested functions and generator expressions as
+    deferred/closure observations, and tracks enclosing try/with constructs and
+    loop/with targets that rebind a name before a load. It is not a complete
+    dataflow or alias analysis.
+    """
+
+    __slots__ = (
+        "_by_name",
+        "_parents",
+        "_shadowing_scopes",
+        "dynamic_read",
+        "declared_global_or_nonlocal",
+    )
+
+    def __init__(self, root: ast.AST) -> None:
+        self._by_name: dict[str, list[_ScopeOccurrence]] = {}
+        self._parents: dict[int, ast.AST] = {}
+        self._shadowing_scopes: list[ast.AST] = []
+        self.dynamic_read = False
+        self.declared_global_or_nonlocal: set[str] = set()
+        self._index_parents(root)
+
+        if isinstance(
+            root, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            for statement in getattr(root, "body", []):
+                self._visit(statement, frozenset(), 0, (), frozenset())
+        else:
+            self._visit(root, frozenset(), 0, (), frozenset())
+
+    def _index_parents(self, root: ast.AST) -> None:
+        for parent in ast.walk(root):
+            for child in ast.iter_child_nodes(parent):
+                self._parents[id(child)] = parent
+
+    def is_ancestor(self, ancestor: ast.AST, node: ast.AST) -> bool:
+        """Return True when ``ancestor`` lexically contains ``node``."""
+        current: ast.AST | None = node
+        while current is not None:
+            if current is ancestor:
+                return True
+            current = self._parents.get(id(current))
+        return False
+
+    def observations(self, name: str) -> tuple[_ScopeOccurrence, ...]:
+        return tuple(self._by_name.get(name, ()))
+
+    def _record(
+        self,
+        node: ast.Name,
+        closure_depth: int,
+        enclosing_try_with: tuple[ast.AST, ...],
+        is_delete: bool,
+    ) -> None:
+        self._by_name.setdefault(node.id, []).append(
+            _ScopeOccurrence(
+                node=node,
+                in_closure=closure_depth > 0,
+                enclosing_try_with=enclosing_try_with,
+                shadowing_scopes=tuple(self._shadowing_scopes),
+                is_delete=is_delete,
+            )
+        )
+
+    def _visit_scope_body(
+        self,
+        statements: list[ast.stmt],
+        closure_depth: int,
+        enclosing_try_with: tuple[ast.AST, ...],
+        local_skip: frozenset[str],
+    ) -> None:
+        """Visit a fresh function/class body with no enclosing loop shadowing."""
+        saved_scopes = self._shadowing_scopes
+        self._shadowing_scopes = []
+        try:
+            for statement in statements:
+                self._visit(
+                    statement,
+                    frozenset(),
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+        finally:
+            self._shadowing_scopes = saved_scopes
+
+    def _visit_function_header(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+        bound: frozenset[str],
+        closure_depth: int,
+        enclosing_try_with: tuple[ast.AST, ...],
+        local_skip: frozenset[str],
+    ) -> None:
+        for decorator in getattr(node, "decorator_list", ()):
+            self._visit(decorator, bound, closure_depth, enclosing_try_with, local_skip)
+        for argument in _argument_nodes(node.args):
+            if argument.annotation is not None:
+                self._visit(
+                    argument.annotation,
+                    bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+        for default in node.args.defaults:
+            self._visit(default, bound, closure_depth, enclosing_try_with, local_skip)
+        for kw_default in node.args.kw_defaults:
+            if kw_default is not None:
+                self._visit(
+                    kw_default, bound, closure_depth, enclosing_try_with, local_skip
+                )
+        returns = getattr(node, "returns", None)
+        if returns is not None:
+            self._visit(returns, bound, closure_depth, enclosing_try_with, local_skip)
+        for type_param in getattr(node, "type_params", ()):
+            self._visit(
+                type_param, bound, closure_depth, enclosing_try_with, local_skip
+            )
+
+    def _visit(
+        self,
+        node: ast.AST,
+        bound: frozenset[str],
+        closure_depth: int,
+        enclosing_try_with: tuple[ast.AST, ...],
+        local_skip: frozenset[str],
+    ) -> None:
+        if isinstance(node, ast.Name):
+            if node.id in local_skip or node.id in bound:
+                return
+            if isinstance(node.ctx, ast.Load):
+                if node.id in _SCOPE_INSPECTION_NAMES:
+                    # A reference to a scope-inspection builtin can be stored
+                    # and called later (for example ``observe = locals``).
+                    self.dynamic_read = True
+                self._record(node, closure_depth, enclosing_try_with, False)
+            elif isinstance(node.ctx, ast.Del):
+                self._record(node, closure_depth, enclosing_try_with, True)
+            return
+
+        if isinstance(node, ast.Attribute) and node.attr in _SCOPE_INSPECTION_BUILTINS:
+            # ``builtins.globals`` (or an aliased builtins module) can inspect
+            # scope even when the receiver is not literally named ``builtins``.
+            self.dynamic_read = True
+
+        if isinstance(node, ast.ImportFrom):
+            if node.module in {"builtins", "__builtins__"} and any(
+                alias.name in _SCOPE_INSPECTION_BUILTINS or alias.name == "*"
+                for alias in node.names
+            ):
+                # ``from builtins import globals as observe`` is still a
+                # scope-inspection gateway.
+                self.dynamic_read = True
+
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            # ``name += value`` reads the old value before rebinding it. The AST
+            # represents the target as Store-only, so record it explicitly.
+            if node.target.id not in local_skip and node.target.id not in bound:
+                self._record(
+                    node.target, closure_depth, enclosing_try_with, False
+                )
+            self._visit(
+                node.value,
+                bound,
+                closure_depth,
+                enclosing_try_with,
+                local_skip,
+            )
+            return
+
+        if isinstance(node, ast.Call):
+            scope_builtins = {"locals", "globals", "eval", "exec", "dir", "vars"}
+            if isinstance(node.func, ast.Name):
+                # ``globals``/``eval``/``exec`` in a nested function can still
+                # read module globals. ``locals``/``dir``/``vars`` without
+                # arguments only expose the current scope, so they matter at
+                # closure_depth zero.
+                if node.func.id in {"globals", "eval", "exec"}:
+                    self.dynamic_read = True
+                elif closure_depth == 0:
+                    if node.func.id in {"locals", "dir"}:
+                        self.dynamic_read = True
+                    elif (
+                        node.func.id == "vars"
+                        and not node.args
+                        and not node.keywords
+                    ):
+                        self.dynamic_read = True
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in {"builtins", "__builtins__"}
+                and node.func.attr in scope_builtins
+            ):
+                self.dynamic_read = True
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._visit_function_header(
+                node, bound, closure_depth, enclosing_try_with, local_skip
+            )
+            local_names, declared_global, declared_nonlocal = _function_bindings(node)
+            self.declared_global_or_nonlocal.update(declared_global)
+            self.declared_global_or_nonlocal.update(declared_nonlocal)
+            nested_skip = frozenset(
+                local_names - declared_global - declared_nonlocal
+            )
+            self._visit_scope_body(
+                node.body, closure_depth + 1, (), nested_skip
+            )
+            return
+
+        if isinstance(node, ast.Lambda):
+            self._visit_function_header(
+                node, bound, closure_depth, enclosing_try_with, local_skip
+            )
+            local_names, declared_global, declared_nonlocal = _function_bindings(node)
+            self.declared_global_or_nonlocal.update(declared_global)
+            self.declared_global_or_nonlocal.update(declared_nonlocal)
+            nested_skip = frozenset(
+                local_names - declared_global - declared_nonlocal
+            )
+            saved_scopes = self._shadowing_scopes
+            self._shadowing_scopes = []
+            try:
+                self._visit(
+                    node.body,
+                    frozenset(),
+                    closure_depth + 1,
+                    (),
+                    nested_skip,
+                )
+            finally:
+                self._shadowing_scopes = saved_scopes
+            return
+
+        if isinstance(node, ast.ClassDef):
+            for decorator in node.decorator_list:
+                self._visit(
+                    decorator, bound, closure_depth, enclosing_try_with, local_skip
+                )
+            for base in node.bases:
+                self._visit(base, bound, closure_depth, enclosing_try_with, local_skip)
+            for keyword in node.keywords:
+                self._visit(
+                    keyword.value,
+                    bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+            self._visit_scope_body(
+                node.body, closure_depth, enclosing_try_with, frozenset()
+            )
+            return
+
+        if isinstance(node, _TRY_TYPES):
+            nested_try_with = enclosing_try_with + (node,)
+            for statement in node.body:
+                self._visit(
+                    statement, bound, closure_depth, nested_try_with, local_skip
+                )
+            for handler in node.handlers:
+                if handler.type is not None:
+                    self._visit(
+                        handler.type,
+                        bound,
+                        closure_depth,
+                        nested_try_with,
+                        local_skip,
+                    )
+                handler_bound = bound
+                if handler.name:
+                    handler_bound = handler_bound | frozenset({handler.name})
+                for statement in handler.body:
+                    self._visit(
+                        statement,
+                        handler_bound,
+                        closure_depth,
+                        nested_try_with,
+                        local_skip,
+                    )
+            for statement in node.orelse:
+                self._visit(
+                    statement, bound, closure_depth, nested_try_with, local_skip
+                )
+            for statement in node.finalbody:
+                self._visit(
+                    statement, bound, closure_depth, nested_try_with, local_skip
+                )
+            return
+
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            nested_try_with = enclosing_try_with + (node,)
+            for item in node.items:
+                self._visit(
+                    item.context_expr,
+                    bound,
+                    closure_depth,
+                    nested_try_with,
+                    local_skip,
+                )
+                if item.optional_vars is not None:
+                    # The optional target is Store-only in the AST. Loads in
+                    # the body still refer to the same function/module binding,
+                    # so they are observations and must not be hidden.
+                    self._visit(
+                        item.optional_vars,
+                        bound,
+                        closure_depth,
+                        nested_try_with,
+                        local_skip,
+                    )
+            self._shadowing_scopes.append(node)
+            try:
+                for statement in node.body:
+                    self._visit(
+                        statement,
+                        bound,
+                        closure_depth,
+                        nested_try_with,
+                        local_skip,
+                    )
+            finally:
+                self._shadowing_scopes.pop()
+            return
+
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            self._visit(
+                node.iter, bound, closure_depth, enclosing_try_with, local_skip
+            )
+            self._visit(
+                node.target,
+                bound,
+                closure_depth,
+                enclosing_try_with,
+                local_skip,
+            )
+            self._shadowing_scopes.append(node)
+            try:
+                for statement in node.body:
+                    self._visit(
+                        statement,
+                        bound,
+                        closure_depth,
+                        enclosing_try_with,
+                        local_skip,
+                    )
+            finally:
+                self._shadowing_scopes.pop()
+            for statement in node.orelse:
+                self._visit(
+                    statement,
+                    bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+            return
+
+        if isinstance(node, ast.While):
+            self._visit(node.test, bound, closure_depth, enclosing_try_with, local_skip)
+            for statement in node.body:
+                self._visit(
+                    statement,
+                    bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+            for statement in node.orelse:
+                self._visit(
+                    statement,
+                    bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+            return
+
+        if isinstance(node, ast.GeneratorExp):
+            inner_bound = bound
+            for index, generator in enumerate(node.generators):
+                if index == 0:
+                    self._visit(
+                        generator.iter,
+                        inner_bound,
+                        closure_depth,
+                        enclosing_try_with,
+                        local_skip,
+                    )
+                else:
+                    self._visit(
+                        generator.iter,
+                        inner_bound,
+                        closure_depth + 1,
+                        (),
+                        local_skip,
+                    )
+                inner_bound = inner_bound | _target_names(generator.target)
+                for condition in generator.ifs:
+                    self._visit(
+                        condition,
+                        inner_bound,
+                        closure_depth + 1,
+                        (),
+                        local_skip,
+                    )
+            self._visit(
+                node.elt,
+                inner_bound,
+                closure_depth + 1,
+                (),
+                local_skip,
+            )
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            inner_bound = bound
+            for generator in node.generators:
+                self._visit(
+                    generator.iter,
+                    inner_bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+                inner_bound = inner_bound | _target_names(generator.target)
+                for condition in generator.ifs:
+                    self._visit(
+                        condition,
+                        inner_bound,
+                        closure_depth,
+                        enclosing_try_with,
+                        local_skip,
+                    )
+            if isinstance(node, ast.DictComp):
+                self._visit(
+                    node.key,
+                    inner_bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+                self._visit(
+                    node.value,
+                    inner_bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+            else:
+                self._visit(
+                    node.elt,
+                    inner_bound,
+                    closure_depth,
+                    enclosing_try_with,
+                    local_skip,
+                )
+            return
+
+        if isinstance(node, ast.Global):
+            self.declared_global_or_nonlocal.update(node.names)
+            return
+        if isinstance(node, ast.Nonlocal):
+            self.declared_global_or_nonlocal.update(node.names)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            self._visit(
+                child,
+                bound,
+                closure_depth,
+                enclosing_try_with,
+                local_skip,
+            )
+
+
 class CodeAnalyzer:
     """Analyzes AST to find optimization candidates."""
 
@@ -90,11 +685,19 @@ class CodeAnalyzer:
         self.source_code = source_code
         self.tree = tree if tree is not None else ast.parse(source_code)
         self.lines = source_code.splitlines()
+        self._scope_observation_cache: dict[int, _ScopeObservationIndex] = {}
 
     def find_candidates(self) -> list[CandidatePattern]:
         """Analyze source code and return detected candidate patterns."""
         candidates: list[CandidatePattern] = []
-        self._traverse(self.tree, candidates, enclosing_scope=None, parent=None)
+        self._traverse(
+            self.tree,
+            candidates,
+            enclosing_scope=None,
+            parent=None,
+            scope_root=None,
+            enclosing_try_with=(),
+        )
 
         # Deduplicate candidates by (rule_id, lineno, end_lineno, original_code) while preserving order
         seen = set()
@@ -139,15 +742,62 @@ class CodeAnalyzer:
         candidates: list[CandidatePattern],
         enclosing_scope: ast.AST | None,
         parent: ast.AST | None,
+        scope_root: ast.AST | None,
+        enclosing_try_with: tuple[ast.AST, ...],
     ) -> None:
         """Recursively traverse the AST."""
+        if isinstance(
+            node,
+            (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
+        ):
+            scope_root = node
+
+        current_try_with = enclosing_try_with
+        if isinstance(node, _TRY_WITH_TYPES):
+            current_try_with = enclosing_try_with + (node,)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # A function body is a fresh exception-observation context.
+            current_try_with = ()
+
         # Check for patterns at this node
-        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.If, ast.For, ast.While, ast.With, ast.AsyncWith, ast.Try)):
-            self._check_block_statements(node, candidates, enclosing_scope or node, parent)
+        if isinstance(
+            node,
+            (
+                ast.Module,
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.If,
+                ast.For,
+                ast.While,
+                ast.With,
+                ast.AsyncWith,
+            ),
+        ) or isinstance(node, _TRY_TYPES):
+            self._check_block_statements(
+                node,
+                candidates,
+                enclosing_scope or node,
+                parent,
+                scope_root or node,
+                current_try_with,
+            )
+
+        child_try_with = enclosing_try_with
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child_try_with = ()
+        elif isinstance(node, _TRY_WITH_TYPES):
+            child_try_with = enclosing_try_with + (node,)
 
         # Recurse into children
         for child in ast.iter_child_nodes(node):
-            self._traverse(child, candidates, enclosing_scope, node)
+            self._traverse(
+                child,
+                candidates,
+                enclosing_scope,
+                node,
+                scope_root,
+                child_try_with,
+            )
 
     def _check_block_statements(
         self,
@@ -155,6 +805,8 @@ class CodeAnalyzer:
         candidates: list[CandidatePattern],
         enclosing_scope: ast.AST,
         parent: ast.AST | None,
+        scope_root: ast.AST,
+        enclosing_try_with: tuple[ast.AST, ...],
     ) -> None:
         """Check consecutive statements in a block for patterns."""
         # Collect all statement lists to check
@@ -205,17 +857,236 @@ class CodeAnalyzer:
                     if candidate:
                         candidates.append(candidate)
 
-            for stmt in body:
+            for index, stmt in enumerate(body):
                 if isinstance(stmt, ast.If):
                     candidate = self._detect_dict_get(stmt, enclosing_scope)
                     if candidate:
+                        dict_name = candidate.metadata["dict_node"].id
+                        key_node = candidate.metadata["key_node"]
+                        mapping_value = self._proven_dict_binding_value(
+                            body, index, dict_name
+                        )
+                        candidate.metadata["mapping_binding_proven"] = (
+                            mapping_value is not None
+                        )
+                        candidate.metadata["key_behavior_proven"] = (
+                            mapping_value is not None
+                            and self._dict_literal_keys_are_proven(mapping_value)
+                            and self._is_proven_key_expression(
+                                body, index, key_node
+                            )
+                        )
                         candidates.append(candidate)
                 self._detect_comparisons_recursive(stmt, candidates, enclosing_scope)
 
             if len(candidates) > first_body_candidate:
                 usage = _ScopeUsageIndex(body)
+                scope_observations = self._scope_observations_for(scope_root)
                 for candidate in candidates[first_body_candidate:]:
                     candidate.metadata["_scope_usage"] = usage
+                    candidate.metadata["_scope_root"] = scope_root
+                    candidate.metadata["_enclosing_try_with"] = enclosing_try_with
+                    candidate.metadata["_scope_observations"] = scope_observations
+
+    def _scope_observations_for(self, scope_root: ast.AST) -> _ScopeObservationIndex:
+        key = id(scope_root)
+        index = self._scope_observation_cache.get(key)
+        if index is None:
+            index = _ScopeObservationIndex(scope_root)
+            self._scope_observation_cache[key] = index
+        return index
+
+    def _statement_binds_name(self, node: ast.AST, name: str) -> bool:
+        """Conservatively detect a rebinding of ``name`` in a statement."""
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == name:
+                return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound == name:
+                    return True
+        if isinstance(node, ast.ExceptHandler) and node.name == name:
+            return True
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return True
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name) and child.id == name and isinstance(
+                child.ctx, (ast.Store, ast.Del)
+            ):
+                return True
+        return False
+
+    def _proven_dict_binding_value(
+        self,
+        body: list[ast.stmt],
+        if_index: int,
+        dict_name: str,
+    ) -> ast.Dict | None:
+        """Return the direct, prior dict-literal value bound to ``dict_name``.
+
+        A Name alone does not prove built-in ``dict`` semantics. We require the
+        most recent binding in the same statement list to be ``name = {...}``,
+        and every statement between that binding and the candidate must be a
+        side-effect-free, non-rebinding statement. Otherwise a call or dynamic
+        construct could rebind a module-level name before the lookup.
+        """
+        for previous_index in range(if_index - 1, -1, -1):
+            previous = body[previous_index]
+            if not self._statement_binds_name(previous, dict_name):
+                continue
+
+            value: ast.AST | None = None
+            if isinstance(previous, ast.Assign):
+                if len(previous.targets) != 1:
+                    return None
+                target = previous.targets[0]
+                if not (
+                    isinstance(target, ast.Name)
+                    and target.id == dict_name
+                ):
+                    return None
+                value = previous.value
+            elif isinstance(previous, ast.AnnAssign):
+                if not (
+                    isinstance(previous.target, ast.Name)
+                    and previous.target.id == dict_name
+                ):
+                    return None
+                value = previous.value
+            else:
+                return None
+
+            if not isinstance(value, ast.Dict):
+                return None
+            if not all(
+                self._is_pure_intervening_statement(statement, dict_name)
+                for statement in body[previous_index + 1:if_index]
+            ):
+                return None
+            return value
+        return None
+
+    def _dict_literal_keys_are_proven(self, node: ast.Dict) -> bool:
+        """Return True when every dict-literal key is a hashable constant.
+
+        This rules out custom ``__hash__``/``__eq__`` methods on stored keys,
+        which can make membership and lookup observable and non-idempotent.
+        A ``**mapping`` entry has no static key and is therefore unproven.
+        """
+        return all(
+            key is not None and self._is_hashable_constant(key)
+            for key in node.keys
+        )
+
+    def _is_proven_key_expression(
+        self,
+        body: list[ast.stmt],
+        if_index: int,
+        key_node: ast.AST,
+    ) -> bool:
+        """Return True when the lookup key is a hashable constant or a proven binding."""
+        if isinstance(key_node, ast.Constant):
+            return self._is_hashable_constant(key_node)
+        if isinstance(key_node, ast.Name):
+            return self._is_proven_constant_binding(body, if_index, key_node.id)
+        return False
+
+    def _is_proven_constant_binding(
+        self,
+        body: list[ast.stmt],
+        if_index: int,
+        name: str,
+    ) -> bool:
+        """Return True when ``name`` was most recently bound to a hashable constant.
+
+        Only a direct prior assignment in the same statement list is accepted.
+        Calls, parameters, imports, loop/with targets, and conditional bindings
+        are not assumed to produce a built-in hashable value.
+        """
+        for previous_index in range(if_index - 1, -1, -1):
+            previous = body[previous_index]
+            if not self._statement_binds_name(previous, name):
+                continue
+
+            if isinstance(previous, ast.Assign):
+                if len(previous.targets) != 1:
+                    return False
+                target = previous.targets[0]
+                if not (isinstance(target, ast.Name) and target.id == name):
+                    return False
+                if not self._is_hashable_constant(previous.value):
+                    return False
+            elif isinstance(previous, ast.AnnAssign):
+                if not (
+                    isinstance(previous.target, ast.Name)
+                    and previous.target.id == name
+                    and previous.value is not None
+                ):
+                    return False
+                if not self._is_hashable_constant(previous.value):
+                    return False
+            else:
+                return False
+
+            return all(
+                self._is_pure_intervening_statement(statement, name)
+                for statement in body[previous_index + 1:if_index]
+            )
+        return False
+
+    def _is_pure_intervening_statement(
+        self, node: ast.stmt, protected_name: str
+    ) -> bool:
+        """Return True for a statement that cannot rebind or execute user code."""
+        if self._statement_binds_name(node, protected_name):
+            return False
+        if isinstance(node, ast.Pass):
+            return True
+        if isinstance(node, ast.Expr):
+            return self._is_pure_expression(node.value)
+        if isinstance(node, ast.Assign):
+            if not all(isinstance(target, ast.Name) for target in node.targets):
+                return False
+            return self._is_pure_expression(node.value)
+        if isinstance(node, ast.AnnAssign):
+            if not isinstance(node.target, ast.Name):
+                return False
+            if node.annotation is not None and not self._is_pure_expression(
+                node.annotation
+            ):
+                return False
+            return node.value is None or self._is_pure_expression(node.value)
+        return False
+
+    def _is_pure_expression(self, node: ast.AST) -> bool:
+        """Conservative proof that evaluating ``node`` cannot run user code."""
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return all(self._is_pure_expression(element) for element in node.elts)
+        if isinstance(node, ast.Set):
+            return all(
+                self._is_pure_expression(element)
+                and self._is_hashable_constant(element)
+                for element in node.elts
+            )
+        if isinstance(node, ast.Dict):
+            for key in node.keys:
+                if key is None or not self._is_hashable_constant(key):
+                    return False
+            return all(self._is_pure_expression(value) for value in node.values)
+        return False
+
+    def _is_hashable_constant(self, node: ast.AST) -> bool:
+        """Return True for a hashable literal that cannot run user code."""
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.Tuple):
+            return all(self._is_hashable_constant(element) for element in node.elts)
+        return False
 
     def _detect_loop_to_comp(
         self,

@@ -243,7 +243,7 @@ class TestFormatAnalysisReport:
 
         report = self.preview.format_analysis_report(result, show_blocked=False)
 
-        assert "Blocked / Unverified Proposals" not in report
+        assert "Blocked / Not Statically Verified Proposals" not in report
 
     def test_report_mixed_safe_and_unsafe(self):
         """Test report with both safe and unsafe proposals."""
@@ -257,9 +257,9 @@ class TestFormatAnalysisReport:
         report = self.preview.format_analysis_report(result)
 
         assert "Safe + Static Checks: 1" in report
-        assert "Blocked/Unverified: 1" in report
+        assert "Blocked/Not Statically Verified: 1" in report
         assert "Safe + Static-Check Proposals" in report
-        assert "Blocked / Unverified Proposals" in report
+        assert "Blocked / Not Statically Verified Proposals" in report
 
     def test_report_zero_candidates(self):
         """Test report with zero candidates."""
@@ -416,7 +416,7 @@ class TestEndToEndIntegration:
 
         # Should have one safe, one unsafe
         assert "Safe + Static Checks: 1" in report
-        assert "Blocked/Unverified: 1" in report
+        assert "Blocked/Not Statically Verified: 1" in report
         assert "Unified Diff" in report
         assert "--- a/test.py" in report
 
@@ -445,8 +445,10 @@ class TestEndToEndIntegration:
         """Test preview with all three rule types."""
         source = (
             "result = []\nfor x in items:\n    result.append(x * 2)\n"
+            "d = {'a': 1}\n"
+            "key = 'a'\n"
             "if key in d:\n    val = d[key]\nelse:\n    val = 0\n"
-            "if z in [1, 2, 3]:\n    pass"
+            "if 3 in [1, 2, 3]:\n    pass"
         )
         transformer = CodeTransformer()
         result = transformer.transform_source(source, "test.py")

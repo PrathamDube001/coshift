@@ -43,7 +43,7 @@ class CandidatePattern:
 
 @dataclass
 class OptimizationProposal:
-    """Represents a proposed code optimization with safety and verification status."""
+    """Represents a proposed optimization with safety and static-check status."""
 
     rule_id: RuleID
     description: str
@@ -76,5 +76,5 @@ class AnalysisResult:
 
     @property
     def blocked_proposals(self) -> list[OptimizationProposal]:
-        """Return proposals that are either unsafe or not verified."""
+        """Return proposals that are unsafe or not statically verified."""
         return [p for p in self.proposals if not (p.is_safe and p.verified)]

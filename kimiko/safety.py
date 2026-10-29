@@ -5,6 +5,8 @@ for candidate optimization patterns.
 """
 
 import ast
+
+from kimiko.analyzer import _ScopeObservationIndex, _ScopeOccurrence
 from kimiko.models import CandidatePattern, RuleID, SafetyHazard
 
 
@@ -39,26 +41,26 @@ class SafetyAnalyzer:
         iterable_node = metadata.get("iterable_node")
         elt_node = metadata.get("elt_node")
         cond_node = metadata.get("cond_node")
-        enclosing_scope = metadata.get("enclosing_scope_node")
 
-        # SCOPE_LEAK: Check if loop_var is used after the loop
+        # SCOPE_LEAK: Check the whole lexical scope, not only the candidate's
+        # immediate statement list. This covers enclosing handlers/finally,
+        # enclosing loops, closures, generator expressions, and dynamic scope
+        # inspection.
         if loop_var:
-            if self._is_name_used_after(candidate, loop_var):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is used after the loop; comprehension would not leak it",
-                    lineno=candidate.lineno,
-                ))
-            # Also check if nested inside another loop that reads loop_var
-            if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_var):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is read by outer loop; comprehension would change scope",
-                    lineno=candidate.lineno,
-                ))
+            scope_hazard = self._loop_var_scope_hazard(candidate, loop_var)
+            if scope_hazard is not None:
+                hazards.append(scope_hazard)
+
+        # EXCEPTION_VISIBLE_TARGET: The original loop binds the accumulator
+        # before consuming the iterable. A comprehension binds it only after
+        # successful completion, so an exception can leave a different value.
+        target_var = candidate.target_variable
+        if target_var:
+            exception_hazard = self._target_exception_hazard(candidate, target_var)
+            if exception_hazard is not None:
+                hazards.append(exception_hazard)
 
         # SELF_REFERENCE: Check if target_variable is referenced in iterable, elt, or cond
-        target_var = candidate.target_variable
         if target_var:
             for node, node_name in [(iterable_node, "iterable"), (elt_node, "element"), (cond_node, "condition")]:
                 if node and self._contains_name_load(node, target_var):
@@ -87,13 +89,49 @@ class SafetyAnalyzer:
         return hazards
 
     def _check_dict_get_safety(self, candidate: CandidatePattern) -> list[SafetyHazard]:
-        """Check safety of dict.get() transformation."""
+        """Check safety of dict.get() transformation.
+
+        The rewrite is allowed only when the mapping is a direct dict-literal
+        binding, every stored key and the lookup key are proven built-in
+        hashable constants, and the default is safe to evaluate eagerly. Those
+        conditions avoid custom ``__hash__``/``__eq__`` code, changed hash-call
+        counts, unbound-key errors, and arbitrary mapping semantics.
+        """
         hazards: list[SafetyHazard] = []
         metadata = candidate.metadata
 
         default_node = metadata.get("default_node")
         key_node = metadata.get("key_node")
         dict_node = metadata.get("dict_node")
+
+        # MAPPING_TYPE_UNPROVEN: A Name is not enough to prove that the object
+        # has built-in dict semantics. The analyzer only marks a direct prior
+        # dict-literal binding as proven.
+        if not metadata.get("mapping_binding_proven", False):
+            hazards.append(SafetyHazard(
+                hazard_type="MAPPING_TYPE_UNPROVEN",
+                description=(
+                    "Mapping is not proven to be a built-in dict with standard "
+                    "in/get semantics; arbitrary mappings are not transformed."
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # KEY_BEHAVIOR_UNPROVEN: The rewrite changes how many times membership
+        # and lookup run. Even for an exact dict, a custom key object (or a
+        # custom object stored as a dict key) can observe that count, raise
+        # from __hash__/__eq__, or return inconsistent results.
+        if not metadata.get("key_behavior_proven", False):
+            hazards.append(SafetyHazard(
+                hazard_type="KEY_BEHAVIOR_UNPROVEN",
+                description=(
+                    "Lookup key or stored dict keys are not proven to use "
+                    "built-in hash/equality; custom __hash__/__eq__ methods can "
+                    "observe the changed number of membership and lookup calls, "
+                    "or raise from those methods."
+                ),
+                lineno=candidate.lineno,
+            ))
 
         # EAGER_EVALUATION_HAZARD: default is evaluated eagerly in dict.get()
         if default_node and not self._is_safe_default(default_node):
@@ -126,7 +164,30 @@ class SafetyAnalyzer:
         metadata = candidate.metadata
 
         list_node = metadata.get("list_node")
+        left_node = metadata.get("left_node")
         if not list_node:
+            return hazards
+
+        # UNHASHABLE_LEFT_OPERAND: The left operand is evaluated once in the
+        # original list membership test. Set membership requires it to be
+        # hashable and may call user-defined __hash__/__eq__, so only a
+        # hashable constant can be proven safe without type information.
+        if left_node is None or not self._is_hashable_constant(left_node):
+            hazards.append(SafetyHazard(
+                hazard_type="UNHASHABLE_LEFT_OPERAND",
+                description=(
+                    "Left operand is not a hashable constant; set membership "
+                    "may raise or call different hashing/equality methods."
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        if not list_node.elts:
+            hazards.append(SafetyHazard(
+                hazard_type="EMPTY_MEMBERSHIP_CONTAINER",
+                description="Empty list membership is not converted to a set literal.",
+                lineno=candidate.lineno,
+            ))
             return hazards
 
         # UNHASHABLE_ELEMENT: Check if all elements are hashable constants
@@ -152,15 +213,13 @@ class SafetyAnalyzer:
             iterable_node = metadata.get("iterable_node")
             elt_node = metadata.get("elt_node")
             cond_node = metadata.get("cond_node")
-            enclosing_scope = metadata.get("enclosing_scope_node")
             target_var = candidate.target_variable
         elif candidate.rule_id == RuleID.DICT_COMP:
             # For dict comp, we have two loop variables (key, value)
-            loop_vars = metadata.get("loop_vars", (None, None))
-            loop_var = loop_vars[0] if loop_vars else None  # Use key var as primary
+            dict_loop_vars = metadata.get("loop_vars", (None, None))
+            loop_var = dict_loop_vars[0] if dict_loop_vars else None  # Primary key var
             iterable_node = metadata.get("iterable_node")
             cond_node = None  # Dict comp doesn't have filter condition in current impl
-            enclosing_scope = metadata.get("enclosing_scope_node")
             target_var = candidate.target_variable
         else:
             return []
@@ -175,22 +234,17 @@ class SafetyAnalyzer:
             loop_vars = (loop_var,) if loop_var else ()
 
         for loop_name in loop_vars:
-            if self._is_name_used_after(candidate, loop_name):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_name}' is used after the loop; comprehension would not leak it",
-                    lineno=candidate.lineno,
-                ))
-            enclosing_scope = metadata.get("enclosing_scope_node")
-            if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_name):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_name}' is read by outer loop; comprehension would change scope",
-                    lineno=candidate.lineno,
-                ))
+            scope_hazard = self._loop_var_scope_hazard(candidate, loop_name)
+            if scope_hazard is not None:
+                hazards.append(scope_hazard)
+
+        target_var = candidate.target_variable
+        if target_var:
+            exception_hazard = self._target_exception_hazard(candidate, target_var)
+            if exception_hazard is not None:
+                hazards.append(exception_hazard)
 
         # SELF_REFERENCE: Check if target_variable is referenced in iterable
-        target_var = candidate.target_variable
         if target_var:
             iterable_node = metadata.get("iterable_node")
             if iterable_node and self._contains_name_load(iterable_node, target_var):
@@ -231,7 +285,6 @@ class SafetyAnalyzer:
         loop_var = metadata.get("loop_var")
         iterable_node = metadata.get("iterable_node")
         cond_node = metadata.get("cond_node")
-        enclosing_scope = metadata.get("enclosing_scope_node")
         target_var = candidate.target_variable
 
         if metadata.get("is_async", False):
@@ -244,21 +297,17 @@ class SafetyAnalyzer:
                 lineno=candidate.lineno,
             ))
 
-        # SCOPE_LEAK: Check if loop_var is used after the loop
+        # SCOPE_LEAK: Check the whole lexical scope for observations of the
+        # loop variable, not only the immediate following statements.
         if loop_var:
-            if self._is_name_used_after(candidate, loop_var):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is used after the loop; any()/all() would not leak it",
-                    lineno=candidate.lineno,
-                ))
-            # Also check if nested inside another loop that reads loop_var
-            if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_var):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is read by outer loop; any()/all() would change scope",
-                    lineno=candidate.lineno,
-                ))
+            scope_hazard = self._loop_var_scope_hazard(candidate, loop_var)
+            if scope_hazard is not None:
+                hazards.append(scope_hazard)
+
+        if target_var:
+            exception_hazard = self._target_exception_hazard(candidate, target_var)
+            if exception_hazard is not None:
+                hazards.append(exception_hazard)
 
         # SCOPE_LEAK for target variable (accumulator)
         if target_var:
@@ -318,6 +367,189 @@ class SafetyAnalyzer:
 
     # Helper methods
 
+    def _loop_var_scope_hazard(
+        self, candidate: CandidatePattern, name: str
+    ) -> SafetyHazard | None:
+        """Return a scope-leak hazard if ``name`` can escape the candidate loop."""
+        index = candidate.metadata.get("_scope_observations")
+        if index is None:
+            return SafetyHazard(
+                hazard_type="SCOPE_ANALYSIS_UNAVAILABLE",
+                description=(
+                    f"No reliable lexical-scope analysis is available for "
+                    f"loop variable '{name}'; the transformation is blocked."
+                ),
+                lineno=candidate.lineno,
+            )
+
+        if name in index.declared_global_or_nonlocal:
+            return SafetyHazard(
+                hazard_type="SCOPE_LEAK",
+                description=(
+                    f"Loop variable '{name}' is declared global/nonlocal; a "
+                    "comprehension would bind it in a different scope."
+                ),
+                lineno=candidate.lineno,
+            )
+        if index.dynamic_read:
+            return SafetyHazard(
+                hazard_type="SCOPE_LEAK",
+                description=(
+                    f"Dynamic scope inspection (locals/globals/eval/exec) can "
+                    f"observe loop variable '{name}'; a comprehension would "
+                    "change its lifetime."
+                ),
+                lineno=candidate.lineno,
+            )
+
+        excluded = self._candidate_node_ids(candidate)
+        for occurrence in index.observations(name):
+            if id(occurrence.node) in excluded:
+                continue
+            if self._is_shadowed_observation(index, occurrence, candidate, name):
+                continue
+            return SafetyHazard(
+                hazard_type="SCOPE_LEAK",
+                description=(
+                    f"Loop variable '{name}' is observed outside the candidate "
+                    "loop; a comprehension would not preserve its scope or "
+                    "lifetime."
+                ),
+                lineno=candidate.lineno,
+            )
+        return None
+
+    def _is_shadowed_observation(
+        self,
+        index: _ScopeObservationIndex,
+        occurrence: _ScopeOccurrence,
+        candidate: CandidatePattern,
+        name: str,
+    ) -> bool:
+        """Return True when a later loop/with definitely rebinds ``name``.
+
+        A loop/with target does not create a lexical scope, but it does replace
+        the value before its body runs. An observation inside such a body is not
+        an observation of the candidate's leaked value unless the rebinding
+        construct is an ancestor of the candidate. For an ancestor, the
+        candidate can overwrite the name and later body code can observe it.
+        """
+        for scope in reversed(occurrence.shadowing_scopes):
+            if not self._scope_binds_name(scope, name):
+                continue
+            return not index.is_ancestor(scope, candidate.node)
+        return False
+
+    def _scope_binds_name(self, scope: ast.AST, name: str) -> bool:
+        if isinstance(scope, (ast.For, ast.AsyncFor)):
+            return name in self._target_names(scope.target)
+        if isinstance(scope, (ast.With, ast.AsyncWith)):
+            return any(
+                item.optional_vars is not None
+                and name in self._target_names(item.optional_vars)
+                for item in scope.items
+            )
+        return False
+
+    def _target_exception_hazard(
+        self, candidate: CandidatePattern, name: str
+    ) -> SafetyHazard | None:
+        """Return a hazard when an exception can expose a different target state.
+
+        The original loop assigns ``target = []`` before the iterable is
+        consumed; a comprehension assigns only after successful completion.
+        Direct straight-line uses after the loop are safe when an exception
+        simply propagates. They are unsafe when a surrounding try/with can
+        suppress the exception and continue, or when a closure/generator can
+        observe the target later.
+        """
+        metadata = candidate.metadata
+        loop_var = metadata.get("loop_var")
+        loop_vars = metadata.get("loop_vars") or ()
+        if name == loop_var or name in loop_vars:
+            return SafetyHazard(
+                hazard_type="TARGET_LOOP_VARIABLE_CONFLICT",
+                description=(
+                    f"Accumulator '{name}' is also a loop variable; the "
+                    "comprehension binds it in a different scope."
+                ),
+                lineno=candidate.lineno,
+            )
+
+        index = metadata.get("_scope_observations")
+        if index is None:
+            return SafetyHazard(
+                hazard_type="TARGET_OBSERVABILITY_UNPROVEN",
+                description=(
+                    f"No reliable lexical-scope analysis is available for "
+                    f"accumulator '{name}'; exception-visible state cannot be "
+                    "ruled out."
+                ),
+                lineno=candidate.lineno,
+            )
+
+        if name in index.declared_global_or_nonlocal:
+            return SafetyHazard(
+                hazard_type="TARGET_OBSERVABILITY_UNPROVEN",
+                description=(
+                    f"Accumulator '{name}' is declared global/nonlocal; an "
+                    "exception can expose a different value outside this scope."
+                ),
+                lineno=candidate.lineno,
+            )
+        if index.dynamic_read:
+            return SafetyHazard(
+                hazard_type="TARGET_OBSERVABILITY_UNPROVEN",
+                description=(
+                    "Dynamic scope inspection (locals/globals/eval/exec) can "
+                    f"observe accumulator '{name}' after an exception."
+                ),
+                lineno=candidate.lineno,
+            )
+
+        excluded = self._candidate_node_ids(candidate)
+        candidate_try_with = {
+            id(node) for node in metadata.get("_enclosing_try_with", ())
+        }
+        for occurrence in index.observations(name):
+            if id(occurrence.node) in excluded:
+                continue
+            if occurrence.in_closure:
+                return SafetyHazard(
+                    hazard_type="TARGET_OBSERVABILITY_UNPROVEN",
+                    description=(
+                        f"Accumulator '{name}' is captured by a closure or "
+                        "deferred generator; an exception can leave it in a "
+                        "different observable state."
+                    ),
+                    lineno=candidate.lineno,
+                )
+            if candidate_try_with:
+                # A surrounding try/with can catch/suppress the exception and
+                # continue to code that observes the accumulator.
+                return SafetyHazard(
+                    hazard_type="TARGET_OBSERVABILITY_UNPROVEN",
+                    description=(
+                        f"Accumulator '{name}' is observed in a scope where a "
+                        "surrounding try/with can continue after an exception; "
+                        "the original loop and comprehension assign it at "
+                        "different times."
+                    ),
+                    lineno=candidate.lineno,
+                )
+            # Without a surrounding suppressor, a direct observation before or
+            # after the loop is only reached when the loop completed normally.
+        return None
+
+    def _candidate_node_ids(self, candidate: CandidatePattern) -> set[int]:
+        """Return node ids belonging to the candidate's assignment and loop."""
+        excluded: set[int] = set()
+        for key in ("assign_node", "for_node"):
+            node = candidate.metadata.get(key)
+            if isinstance(node, ast.AST):
+                excluded.update(id(child) for child in ast.walk(node))
+        return excluded
+
     def _is_name_used_after(self, candidate: CandidatePattern, name: str) -> bool:
         """Check same-block use after a candidate, using the analyzer's index.
 
@@ -357,54 +589,84 @@ class SafetyAnalyzer:
         Returns:
             True if the name is loaded in a context where it's not shadowed
         """
-        for n in ast.walk(node):
-            if isinstance(n, ast.Name) and n.id == name:
-                if isinstance(n.ctx, ast.Load) and name not in shadowed:
+        if isinstance(node, ast.Name):
+            return (
+                node.id == name
+                and isinstance(node.ctx, ast.Load)
+                and name not in shadowed
+            )
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Be conservative: a closure can observe the outer name. A locally
+            # bound name is ignored by the full scope index; this fallback keeps
+            # the old conservative behavior.
+            return self._contains_name_load(node, name)
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            if self._contains_name_load_with_shadowing(node.iter, name, shadowed):
+                return True
+            inner = shadowed | set(self._target_names(node.target))
+            return any(
+                self._contains_name_load_with_shadowing(statement, name, inner)
+                for statement in node.body
+            ) or any(
+                self._contains_name_load_with_shadowing(statement, name, shadowed)
+                for statement in node.orelse
+            )
+        if isinstance(node, ast.While):
+            return (
+                self._contains_name_load_with_shadowing(node.test, name, shadowed)
+                or any(
+                    self._contains_name_load_with_shadowing(statement, name, shadowed)
+                    for statement in node.body
+                )
+                or any(
+                    self._contains_name_load_with_shadowing(statement, name, shadowed)
+                    for statement in node.orelse
+                )
+            )
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            inner = set(shadowed)
+            for item in node.items:
+                if self._contains_name_load_with_shadowing(
+                    item.context_expr, name, shadowed
+                ):
                     return True
-                elif isinstance(n.ctx, ast.Store):
-                    # New binding shadows the name in this scope and nested scopes
-                    # We need to create a new shadowed set for nested scopes
-                    # For simplicity, we add to the current shadowed set
-                    # This is a conservative approximation - in reality, the shadowing
-                    # only applies to the scope of the binding, but for safety checking
-                    # this conservative approach is acceptable
-                    shadowed.add(name)
-            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                # Function definitions create new scopes - stop traversing
-                # The function's body will be checked separately if needed
-                continue
-            elif isinstance(n, (ast.For, ast.While)):
-                # For loops create new scope for the target variable
-                # Check if the target shadows our name
-                if isinstance(n.target, ast.Name) and n.target.id == name:
-                    # The target shadows the name in the loop body
-                    # We need to check the body with the name shadowed
-                    for stmt in n.body:
-                        if self._contains_name_load_with_shadowing(stmt, name, shadowed | {name}):
-                            return True
-                    # Also check the iterable (which is in the outer scope)
-                    if self._contains_name_load_with_shadowing(n.iter, name, shadowed):
+                if item.optional_vars is not None:
+                    inner.update(self._target_names(item.optional_vars))
+            return any(
+                self._contains_name_load_with_shadowing(statement, name, inner)
+                for statement in node.body
+            )
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            inner = set(shadowed)
+            for generator in node.generators:
+                if self._contains_name_load_with_shadowing(
+                    generator.iter, name, inner
+                ):
+                    return True
+                inner.update(self._target_names(generator.target))
+                for condition in generator.ifs:
+                    if self._contains_name_load_with_shadowing(
+                        condition, name, inner
+                    ):
                         return True
-                    # Skip the body since we already checked it
-                    continue
-                elif isinstance(n, ast.comprehension):
-                    # Comprehensions create new scope for the target
-                    if isinstance(n.target, ast.Name) and n.target.id == name:
-                        # Check the iter and ifs with the name shadowed
-                        if self._contains_name_load_with_shadowing(n.iter, name, shadowed | {name}):
-                            return True
-                        for if_clause in n.ifs:
-                            if self._contains_name_load_with_shadowing(if_clause, name, shadowed | {name}):
-                                return True
-                        continue
-                    # Check the iter and ifs in the outer scope
-                    if self._contains_name_load_with_shadowing(n.iter, name, shadowed):
-                        return True
-                    for if_clause in n.ifs:
-                        if self._contains_name_load_with_shadowing(if_clause, name, shadowed):
-                            return True
-                        continue
-        return False
+            if isinstance(node, ast.DictComp):
+                return self._contains_name_load_with_shadowing(
+                    node.key, name, inner
+                ) or self._contains_name_load_with_shadowing(
+                    node.value, name, inner
+                )
+            return self._contains_name_load_with_shadowing(node.elt, name, inner)
+        return any(
+            self._contains_name_load_with_shadowing(child, name, shadowed)
+            for child in ast.iter_child_nodes(node)
+        )
+
+    def _target_names(self, target: ast.AST) -> frozenset[str]:
+        return frozenset(
+            child.id
+            for child in ast.walk(target)
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+        )
 
     def _is_nested_in_loop_reading_var(self, scope: ast.AST, var_name: str) -> bool:
         """Check if scope is a loop that reads the given variable."""
@@ -434,23 +696,30 @@ class SafetyAnalyzer:
         return False
 
     def _is_safe_default(self, node: ast.AST) -> bool:
-        """Check if default expression is a safe constant/literal."""
-        # Safe: ast.Constant (int, float, str, bytes, bool, None, Ellipsis)
+        """Check if a default can be evaluated eagerly without raising/side effects.
+
+        A bare Name is not safe: it may be unbound, and evaluating it eagerly
+        changes when a NameError is raised. Set elements and dict keys must also
+        be hashable, because constructing those literals can raise.
+        """
         if isinstance(node, ast.Constant):
             return True
-        # Safe: containers of constants. Dict keys are checked separately because
-        # a Dict AST has no ``elts`` attribute.
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        if isinstance(node, (ast.List, ast.Tuple)):
             return all(self._is_safe_default(element) for element in node.elts)
-        if isinstance(node, ast.Dict):
+        if isinstance(node, ast.Set):
             return all(
-                self._is_safe_default(key)
-                for key in node.keys
-                if key is not None
-            ) and all(self._is_safe_default(value) for value in node.values)
-        # Safe: simple name load (variable reference)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            return True
+                self._is_safe_default(element)
+                and self._is_hashable_constant(element)
+                for element in node.elts
+            )
+        if isinstance(node, ast.Dict):
+            for key in node.keys:
+                if key is None:
+                    # ``{**mapping}`` can invoke arbitrary mapping code.
+                    return False
+                if not self._is_safe_default(key) or not self._is_hashable_constant(key):
+                    return False
+            return all(self._is_safe_default(value) for value in node.values)
         return False
 
     def _is_simple_expression(self, node: ast.AST) -> bool:

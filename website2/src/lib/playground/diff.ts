@@ -136,3 +136,22 @@ export function diffStats(diff: PlaygroundDiffLine[]): { additions: number; remo
     { additions: 0, removals: 0 },
   );
 }
+
+/**
+ * Reconstructs the complete unified diff for copying. Virtualized views only
+ * mount a window of rows, so clipboard output must be built from the full diff
+ * model instead of the DOM. Rows use ASCII diff markers and the source's
+ * dominant line ending.
+ */
+export function formatDiffForClipboard(diff: readonly PlaygroundDiffLine[], eol = "\n"): string {
+  if (diff.length === 0) return "";
+  const ending = eol.length > 0 ? eol : "\n";
+  return (
+    diff
+      .map((line) => {
+        const marker = line.type === "add" ? "+" : line.type === "remove" ? "-" : " ";
+        return `${marker}${line.text}`;
+      })
+      .join(ending) + ending
+  );
+}

@@ -151,7 +151,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if is_directory and not args.json:
         print_run_summary(
             files_scanned=len(files),
-            optimizations_label="safe optimizations found",
+            optimizations_label="safety-gated optimizations found",
             total_optimizations=total_safe,
             total_blocked=total_blocked,
             errors=errors,
@@ -161,7 +161,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
-    """Diff command: show unified diffs for safe optimizations."""
+    """Diff command: show unified diffs for safety-gated, static-checked optimizations."""
     path = Path(args.path)
     if not path.exists():
         print_error(f"Error: Path not found: {path}")
@@ -214,12 +214,12 @@ def cmd_diff(args: argparse.Namespace) -> int:
                 safe_print(diff)
 
     if not any_diffs:
-        safe_print("No safe optimizations found.")
+        safe_print("No safety-gated optimizations found.")
 
     if is_directory:
         print_run_summary(
             files_scanned=len(files),
-            optimizations_label="safe optimizations found",
+            optimizations_label="safety-gated optimizations found",
             total_optimizations=total_safe,
             total_blocked=total_blocked,
             errors=errors,
@@ -229,7 +229,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 
 def cmd_apply(args: argparse.Namespace) -> int:
-    """Apply command: write safe optimizations to disk."""
+    """Apply command: write safety-gated, static-checked optimizations to disk."""
     path = Path(args.path)
     if not path.exists():
         print_error(f"Error: Path not found: {path}")
@@ -262,7 +262,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
         total_blocked += len(result.blocked_proposals)
 
         if not result.safe_proposals or result.transformed_source == result.original_source:
-            safe_print(f"{file_path}: 0 changes applied (no safe optimizations)")
+            safe_print(
+                f"{file_path}: 0 changes applied (no safety-gated optimizations)"
+            )
             continue
 
         if args.dry_run:
@@ -297,7 +299,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
         # Report blocked proposals
         blocked = result.blocked_proposals
         if blocked:
-            safe_print(f"  Skipped {len(blocked)} unsafe/unverified candidate(s)")
+            safe_print(
+                f"  Skipped {len(blocked)} blocked/not statically verified candidate(s)"
+            )
 
     if is_directory:
         label = "optimizations that would be applied" if args.dry_run else "optimizations applied"
@@ -390,7 +394,9 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument("path", help="Path to .py file or directory")
     check_parser.add_argument("--json", action="store_true", help="Output JSON report")
     check_parser.add_argument(
-        "--no-blocked", action="store_true", help="Hide blocked/unverified proposals"
+        "--no-blocked",
+        action="store_true",
+        help="Hide blocked/not statically verified proposals",
     )
     check_parser.add_argument(
         "--no-diff", action="store_true", help="Hide unified diff"
@@ -402,7 +408,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # diff command
     diff_parser = subparsers.add_parser(
-        "diff", help="Show unified diffs for safe optimizations only"
+        "diff",
+        help="Show unified diffs for safety-gated, statically checked optimizations",
     )
     diff_parser.add_argument("path", help="Path to .py file or directory")
     diff_parser.add_argument(
@@ -415,7 +422,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # apply command
     apply_parser = subparsers.add_parser(
-        "apply", help="Apply safe, static-checked optimizations to file(s)"
+        "apply",
+        help="Apply safety-gated, statically checked optimizations to file(s)",
     )
     apply_parser.add_argument("path", help="Path to .py file or directory")
     apply_parser.add_argument(

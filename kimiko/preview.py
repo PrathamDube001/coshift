@@ -76,7 +76,7 @@ class PreviewGenerator:
         lines.append(header)
 
         if proposal.is_safe and proposal.verified:
-            # Safe & verified
+            # Safe & statically verified
             orig_label = self._colorize("- Original:", self.RED, color)
             trans_label = self._colorize("+ Transformed:", self.GREEN, color)
 
@@ -101,7 +101,7 @@ class PreviewGenerator:
                 lines.append(f"  {self._colorize(hazard_str, self.RED, color)}")
 
         else:
-            # Rolled back (unverified)
+            # Rolled back (not statically approved)
             lines.append("Original:")
             lines.append(self._indent(proposal.original_code, "  "))
             lines.append("")
@@ -126,13 +126,13 @@ class PreviewGenerator:
         # Summary counts
         total = len(result.proposals)
         safe_verified = len(result.safe_proposals)
-        # Blocked includes unsafe + safe but unverified
+        # Blocked includes unsafe + safe but not statically approved
         blocked_count = len([p for p in result.proposals if not (p.is_safe and p.verified)])
 
         summary = (
             f"Total candidates: {total}, "
             f"Safe + Static Checks: {safe_verified}, "
-            f"Blocked/Unverified: {blocked_count}"
+            f"Blocked/Not Statically Verified: {blocked_count}"
         )
         lines.append(summary)
         lines.append("")
@@ -148,14 +148,16 @@ class PreviewGenerator:
                 lines.append(self.format_proposal_preview(proposal, color=color))
                 lines.append("")
 
-        # Blocked/unverified proposals
+        # Blocked/not statically verified proposals
         if show_blocked:
             blocked_proposals = [
                 p for p in result.proposals if not (p.is_safe and p.verified)
             ]
             if blocked_proposals:
                 section_title = self._colorize(
-                    "--- Blocked / Unverified Proposals ---", self.RED, color
+                    "--- Blocked / Not Statically Verified Proposals ---",
+                    self.RED,
+                    color,
                 )
                 lines.append(section_title)
                 lines.append("")

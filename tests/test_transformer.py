@@ -49,34 +49,34 @@ else:
 
     def test_list_to_set_in_simple(self):
         """Test list to set in transformation."""
-        source = """if x in [1, 2, 3]:
+        source = """if 2 in [1, 2, 3]:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         transformer = CodeTransformer()
         transformed = transformer.transform_candidate(candidates[0])
-        assert "x in {1, 2, 3}" in transformed
+        assert "2 in {1, 2, 3}" in transformed
 
     def test_list_to_set_in_not_in(self):
         """Test not in list to not in set transformation."""
-        source = """if x not in [1, 2, 3]:
+        source = """if 2 not in [1, 2, 3]:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         transformer = CodeTransformer()
         transformed = transformer.transform_candidate(candidates[0])
-        assert "x not in {1, 2, 3}" in transformed
+        assert "2 not in {1, 2, 3}" in transformed
 
     def test_list_to_set_in_deduplicates(self):
         """Test that duplicate elements are deduplicated in set."""
-        source = """if x in [1, 2, 2, 3]:
+        source = """if 2 in [1, 2, 2, 3]:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         transformer = CodeTransformer()
         transformed = transformer.transform_candidate(candidates[0])
         # Should deduplicate 2
-        assert "x in {1, 2, 3}" in transformed
+        assert "2 in {1, 2, 3}" in transformed
 
 
 class TestTransformSourceSafe:
@@ -107,7 +107,9 @@ for x in items:
 
     def test_safe_dict_get(self):
         """Test safe dict.get transformation."""
-        source = """if key in d:
+        source = """d = {'a': 1}
+key = 'a'
+if key in d:
     val = d[key]
 else:
     val = 0"""
@@ -119,12 +121,12 @@ else:
 
     def test_safe_list_to_set_in(self):
         """Test safe list to set transformation."""
-        source = """if x in [1, 2, 3]:
+        source = """if 2 in [1, 2, 3]:
     pass"""
         transformer = CodeTransformer()
         result = transformer.transform_source(source)
         assert result.proposals[0].is_safe is True
-        assert "x in {1, 2, 3}" in result.transformed_source
+        assert "2 in {1, 2, 3}" in result.transformed_source
 
     def test_multiple_safe_candidates(self):
         """Test multiple safe candidates in same file."""
@@ -139,13 +141,15 @@ for y in items:
     result2.append(y + 1)
 
 # Dict get
+d = {'a': 1}
+key = 'a'
 if key in d:
     val = d[key]
 else:
     val = 0
 
 # List to set
-if z in [1, 2, 3]:
+if 3 in [1, 2, 3]:
     pass"""
         transformer = CodeTransformer()
         result = transformer.transform_source(source)
@@ -154,7 +158,7 @@ if z in [1, 2, 3]:
         assert "result = [x * 2 for x in items]" in result.transformed_source
         assert "result2 = [y + 1 for y in items]" in result.transformed_source
         assert "val = d.get(key, 0)" in result.transformed_source
-        assert "z in {1, 2, 3}" in result.transformed_source
+        assert "3 in {1, 2, 3}" in result.transformed_source
 
     def test_transformed_code_executes_same(self):
         """Test that transformed code produces same runtime behavior."""
@@ -244,6 +248,31 @@ else:
         hazards = safety.check_candidate(candidates[0])
         assert any(h.hazard_type == "EXPRESSION_REEVALUATION_HAZARD" for h in hazards)
 
+    def test_unsafe_dict_get_custom_key_behavior(self):
+        """A key with observable hash/equality behavior must be blocked."""
+        source = """class Key:
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        return self is other
+
+key = Key()
+d = {'a': 1}
+if key in d:
+    val = d[key]
+else:
+    val = 0"""
+        transformer = CodeTransformer()
+        result = transformer.transform_source(source)
+
+        assert result.proposals[0].is_safe is False
+        assert any(
+            h.hazard_type == "KEY_BEHAVIOR_UNPROVEN"
+            for h in result.proposals[0].hazards
+        )
+        assert result.transformed_source == source
+
     def test_unsafe_list_to_set_unhashable(self):
         """Test list to set with unhashable elements is blocked."""
         source = """if x in [[1, 2], [3, 4], [5, 6]]:
@@ -284,6 +313,8 @@ print(y)"""
     def test_mixed_dict_get_safe_and_unsafe(self):
         """Test file with both safe and unsafe dict.get patterns."""
         source = """# Safe
+d = {'a': 1}
+key = 'a'
 if key in d:
     val = d[key]
 else:
@@ -305,7 +336,7 @@ else:
     def test_mixed_list_to_set_safe_and_unsafe(self):
         """Test file with both safe and unsafe list to set patterns."""
         source = """# Safe
-if x in [1, 2, 3]:
+if 2 in [1, 2, 3]:
     pass
 
 # Unsafe (unhashable)
@@ -316,7 +347,7 @@ if y in [[1], [2], [3]]:
         assert len(result.proposals) == 2
         assert result.proposals[0].is_safe is True
         assert result.proposals[1].is_safe is False
-        assert "x in {1, 2, 3}" in result.transformed_source
+        assert "2 in {1, 2, 3}" in result.transformed_source
         assert "[[1], [2], [3]]" in result.transformed_source
 
     def test_all_three_rules_mixed(self):
@@ -327,13 +358,14 @@ for x in items:
     result.append(x * 2)
 
 # Unsafe dict get
+d = {'a': 1}
 if key in d:
     val = d[key]
 else:
     val = expensive()
 
 # Safe list to set
-if z in [1, 2, 3]:
+if 3 in [1, 2, 3]:
     pass"""
         transformer = CodeTransformer()
         result = transformer.transform_source(source)
@@ -343,7 +375,7 @@ if z in [1, 2, 3]:
         assert result.proposals[2].is_safe is True
         assert "result = [x * 2 for x in items]" in result.transformed_source
         assert "expensive()" in result.transformed_source
-        assert "z in {1, 2, 3}" in result.transformed_source
+        assert "3 in {1, 2, 3}" in result.transformed_source
 
 
 class TestTransformSourceEdgeCases:
@@ -366,6 +398,20 @@ class TestTransformSourceEdgeCases:
         result = transformer.transform_source(source)
         assert len(result.proposals) == 0
         assert result.transformed_source == ""
+
+    def test_transform_candidates_rejects_invalid_source_without_candidates(self):
+        """Invalid source is not a successful no-op when no candidates are supplied."""
+        transformer = CodeTransformer()
+        with pytest.raises(SyntaxError):
+            transformer.transform_candidates("def broken(:\n", [])
+
+    def test_transform_candidates_valid_source_without_candidates_is_noop(self):
+        """Valid source with no candidates still returns an unchanged result."""
+        source = "x = 1\n"
+        transformer = CodeTransformer()
+        result = transformer.transform_candidates(source, [])
+        assert result.transformed_source == source
+        assert result.proposals == []
 
     def test_nested_function_loops(self):
         """Test loops inside functions."""
@@ -486,7 +532,7 @@ class TestSourcePreservation:
         source = (
             "result = []\n"
             "for x in items:\n"
-            "    if x in [1, 2, 3]:\n"
+            "    if 3 in [1, 2, 3]:\n"
             "        result.append(x)\n"
         )
         result = CodeTransformer().transform_source(source)
@@ -519,10 +565,10 @@ class TestSourcePreservation:
         assert result.transformed_source.count("\n") == 2
 
     def test_list_to_set_preserves_braces_inside_strings(self):
-        source = 'if value in ["}", "a", "b"]:\n    pass\n'
+        source = 'if "a" in ["}", "a", "b"]:\n    pass\n'
         result = CodeTransformer().transform_source(source)
 
-        assert "value in {" in result.transformed_source
+        assert '"a" in {' in result.transformed_source
         parsed = ast.parse(result.transformed_source)
         compare = parsed.body[0].test
         assert isinstance(compare, ast.Compare)
@@ -537,6 +583,8 @@ class TestSourcePreservation:
 
     def test_dict_literal_default_does_not_crash(self):
         source = (
+            "d = {'a': 1}\n"
+            "key = 'a'\n"
             "if key in d:\n"
             "    val = d[key]\n"
             "else:\n"
@@ -604,10 +652,28 @@ print(val)"""
 
         assert orig_out == trans_out
 
+    def test_dict_get_constant_key_present_and_missing_runtime(self):
+        """Constant keys are safe for both present and missing lookups."""
+        transformer = CodeTransformer()
+        for key_literal in ("'a'", "'b'"):
+            source = f"""d = {{'a': 1}}
+if {key_literal} in d:
+    val = d[{key_literal}]
+else:
+    val = 0
+print(val)"""
+            result = transformer.transform_source(source)
+            assert result.proposals[0].is_safe is True
+
+            orig_out = {}
+            exec(source, {}, orig_out)
+            trans_out = {}
+            exec(result.transformed_source, {}, trans_out)
+            assert orig_out == trans_out
+
     def test_list_to_set_runtime_equivalence(self):
         """Test runtime equivalence for list to set."""
-        source = """x = 2
-if x in [1, 2, 3]:
+        source = """if 2 in [1, 2, 3]:
     result = True
 else:
     result = False
