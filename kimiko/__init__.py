@@ -9,41 +9,70 @@ from kimiko.models import (
     AnalysisResult,
     CandidatePattern,
     OptimizationProposal,
+    PolicyStatus,
     RuleID,
+    RuleMaturity,
     SafetyHazard,
+    VerificationEvidence,
+    VerificationMode,
 )
+from kimiko.policy import PolicyDecision, PolicyViolation, RulePolicy
 from kimiko.preview import PreviewGenerator
+from kimiko.rules import RULE_SPECS, RuleSpec, get_rule_spec, iter_rule_specs
 from kimiko.safety import SafetyAnalyzer
 from kimiko.transformer import CodeTransformer
-from kimiko.verifier import EquivalenceVerifier
-
+from kimiko.verifier import EquivalenceVerifier, VerificationResult
 
 __version__ = "0.1.0"
 
 __all__ = [
     "RuleID",
+    "RuleMaturity",
+    "VerificationMode",
+    "PolicyStatus",
     "SafetyHazard",
+    "VerificationEvidence",
     "CandidatePattern",
     "OptimizationProposal",
     "AnalysisResult",
+    "RuleSpec",
+    "RULE_SPECS",
+    "get_rule_spec",
+    "iter_rule_specs",
+    "RulePolicy",
+    "PolicyDecision",
+    "PolicyViolation",
     "CodeAnalyzer",
     "SafetyAnalyzer",
     "CodeTransformer",
     "EquivalenceVerifier",
+    "VerificationResult",
     "PreviewGenerator",
     "analyze_code",
 ]
 
 
-def analyze_code(source_code: str, file_path: str = "<string>") -> AnalysisResult:
+def analyze_code(
+    source_code: str,
+    file_path: str = "<string>",
+    *,
+    policy: RulePolicy | None = None,
+) -> AnalysisResult:
     """Analyze Python source code and return optimization proposals.
+
+    By default, every transformation rule is disabled.  No rule is currently
+    eligible for opt-in: all registered rules are quarantined until their proof
+    obligations are satisfied.  Analysis and diagnostics still run for
+    quarantined rules; only transformation, verification, and application are
+    gated.
 
     Args:
         source_code: The Python source code to analyze.
         file_path: Optional path for the source file (used in reports).
+        policy: Optional explicit rule policy.
 
     Returns:
         AnalysisResult containing proposals, transformed source, and metadata.
     """
-    transformer = CodeTransformer()
+    transformer = CodeTransformer(policy=policy)
     return transformer.transform_source(source_code, file_path)

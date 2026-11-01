@@ -3,12 +3,38 @@
 import pytest
 
 from kimiko.models import (
-    RuleID,
-    SafetyHazard,
+    AnalysisResult,
     CandidatePattern,
     OptimizationProposal,
-    AnalysisResult,
+    PolicyStatus,
+    RuleID,
+    SafetyHazard,
+    VerificationEvidence,
+    VerificationMode,
 )
+
+
+def _sealed_evidence(
+    proposal: OptimizationProposal,
+    original_source: str,
+    transformed_source: str,
+) -> VerificationEvidence:
+    """Create test-only sealed evidence for model behavior tests."""
+    return VerificationEvidence._issue(
+        rule_id=proposal.rule_id,
+        original_source=original_source,
+        transformed_source=transformed_source,
+        lineno=proposal.lineno,
+        end_lineno=proposal.lineno,
+        original_code=proposal.original_code,
+        transformed_code=proposal.transformed_code,
+        target_variable=proposal.target_variable,
+        hazards=(),
+        policy_status=PolicyStatus.ALLOWED,
+        policy_reason="",
+        verification_mode=VerificationMode.STATIC,
+        notes="test evidence",
+    )
 
 
 class TestSafetyHazard:
@@ -62,12 +88,39 @@ class TestOptimizationProposal:
             is_safe=True,
             hazards=[hazard],
             verified=True,
-            verification_notes="Verified via symbolic execution",
+            verification_notes="Verified via static analysis",
         )
         assert proposal.is_safe is True
         assert len(proposal.hazards) == 1
         assert proposal.verified is True
-        assert "symbolic execution" in proposal.verification_notes
+        assert "static analysis" in proposal.verification_notes
+        assert proposal.is_applicable is False
+
+    def test_is_applicable_requires_sealed_evidence(self):
+        proposal = OptimizationProposal(
+            rule_id=RuleID.LOOP_TO_COMP,
+            description="Applicable candidate",
+            lineno=1,
+            original_code="for x in y: pass",
+            transformed_code="[x for x in y]",
+            is_safe=True,
+            verified=True,
+        )
+        # Mutable display flags are not authorization.
+        assert proposal.is_applicable is False
+
+        source = "for x in y: pass"
+        evidence = _sealed_evidence(proposal, source, proposal.transformed_code)
+        proposal.evidence = evidence
+        assert proposal.is_applicable is True
+
+        # Evidence remains authoritative even if display flags are changed.
+        proposal.is_safe = False
+        proposal.verified = False
+        assert proposal.is_applicable is True
+
+        proposal.evidence = None
+        assert proposal.is_applicable is False
 
 
 class TestAnalysisResult:
@@ -95,6 +148,9 @@ class TestAnalysisResult:
             transformed_code="[x for x in y]",
             is_safe=True,
             verified=True,
+        )
+        safe_proposal.evidence = _sealed_evidence(
+            safe_proposal, "", safe_proposal.transformed_code
         )
         unsafe_proposal = OptimizationProposal(
             rule_id=RuleID.DICT_GET,
@@ -163,22 +219,22 @@ class TestAnalysisResult:
         assert result.safe_proposals == []
 
     def test_blocked_proposals_empty(self):
-        """Test blocked_proposals returns empty list when all are safe."""
+        """Test blocked_proposals returns empty list when all have evidence."""
+        proposal = OptimizationProposal(
+            rule_id=RuleID.LOOP_TO_COMP,
+            description="Safe",
+            lineno=1,
+            original_code="x",
+            transformed_code="y",
+            is_safe=True,
+            verified=True,
+        )
+        proposal.evidence = _sealed_evidence(proposal, "", proposal.transformed_code)
         result = AnalysisResult(
             file_path="test.py",
             original_source="",
             transformed_source="",
-            proposals=[
-                OptimizationProposal(
-                    rule_id=RuleID.LOOP_TO_COMP,
-                    description="Safe",
-                    lineno=1,
-                    original_code="x",
-                    transformed_code="y",
-                    is_safe=True,
-                    verified=True,
-                )
-            ],
+            proposals=[proposal],
         )
         assert result.blocked_proposals == []
 

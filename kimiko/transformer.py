@@ -1,379 +1,388 @@
 """Code transformation module.
 
-This module applies verified, semantics-preserving AST rewrites to generate
-transformed code from safe optimization proposals.
+This module applies policy-cleared, statically verified AST rewrites to
+generate transformed code from safe optimization proposals.
+
+The public transformation boundary never trusts a candidate or proposal on its
+own.  A candidate is re-derived from the original source, safety is re-run, the
+verifier issues sealed evidence, and the final complete source is reparsed and
+revalidated before a proposal can be reported as applicable.
 """
 
+from __future__ import annotations
+
 import ast
-import re
+import hashlib
+import io
+import tokenize
+from dataclasses import dataclass
+
 from kimiko.analyzer import CodeAnalyzer
 from kimiko.models import (
     AnalysisResult,
     CandidatePattern,
     OptimizationProposal,
+    PolicyStatus,
     RuleID,
-    SafetyHazard,
+    VerificationEvidence,
 )
+from kimiko.policy import PolicyDecision, PolicyViolation, RulePolicy
 from kimiko.safety import SafetyAnalyzer
-from kimiko.verifier import EquivalenceVerifier
+from kimiko.verifier import EquivalenceVerifier, VerificationResult
+
+
+class OverlappingSourceEditsError(ValueError):
+    """Raised when source edits overlap or are otherwise ambiguous."""
+
+
+@dataclass(frozen=True)
+class _SourceEdit:
+    """One exact character-range replacement in the original source."""
+
+    start: int
+    end: int
+    replacement: str
+    rule_id: RuleID
+    lineno: int
+    end_lineno: int
+
+    def overlaps(self, other: _SourceEdit) -> bool:
+        return self.start < other.end and other.start < self.end
+
+
+@dataclass
+class _CandidatePlan:
+    candidate: CandidatePattern
+    proposal: OptimizationProposal
+    evidence: VerificationEvidence | None = None
+    edit: _SourceEdit | None = None
+
+
+def _digest_source(source: str) -> str:
+    """Return the SHA-256 digest used for candidate/source binding."""
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
 def _byte_to_char_idx(line: str, byte_offset: int) -> int:
-    """Converts a UTF-8 byte offset from ast.col_offset into a Python string character index."""
-    encoded = line.encode('utf-8')
+    """Convert a UTF-8 byte offset from ast.col_offset to a character index."""
+    encoded = line.encode("utf-8")
     if byte_offset >= len(encoded):
         return len(line)
-    return len(encoded[:byte_offset].decode('utf-8'))
+    return len(encoded[:byte_offset].decode("utf-8"))
+
+
+def _line_starts(source: str) -> list[int]:
+    """Return character offsets at the start of each physical source line."""
+    starts = [0]
+    for index, char in enumerate(source):
+        if char == "\n":
+            starts.append(index + 1)
+    return starts
+
+
+def _line_content_end(source: str, line_start: int) -> int:
+    """Return the offset just before the line's newline sequence, if any."""
+    newline = source.find("\n", line_start)
+    if newline == -1:
+        return len(source)
+    if newline > line_start and source[newline - 1] == "\r":
+        return newline - 1
+    return newline
+
+
+def _node_offsets(source: str, node: ast.AST) -> tuple[int, int]:
+    """Return exact character offsets for an AST node in ``source``."""
+    starts = _line_starts(source)
+    lineno = getattr(node, "lineno", None)
+    end_lineno = getattr(node, "end_lineno", None)
+    col_offset = getattr(node, "col_offset", None)
+    end_col_offset = getattr(node, "end_col_offset", None)
+    if not isinstance(lineno, int) or not isinstance(end_lineno, int):
+        raise ValueError("AST node has no source location")
+    if not isinstance(col_offset, int) or not isinstance(end_col_offset, int):
+        raise ValueError("AST node has no source column information")
+    if lineno < 1 or end_lineno < lineno or end_lineno > len(starts):
+        raise ValueError("AST node source location is outside source")
+
+    start_line = source[starts[lineno - 1]:_line_content_end(source, starts[lineno - 1])]
+    end_line_start = starts[end_lineno - 1]
+    end_line = source[end_line_start:_line_content_end(source, end_line_start)]
+    start = starts[lineno - 1] + _byte_to_char_idx(start_line, col_offset)
+    end = end_line_start + _byte_to_char_idx(end_line, end_col_offset)
+    if start > end:
+        raise ValueError("AST node source range is invalid")
+    return start, end
+
+
+def _detect_newline(source: str) -> str:
+    """Return the source's dominant newline sequence."""
+    if "\r\n" in source:
+        return "\r\n"
+    if "\n" in source:
+        return "\n"
+    if "\r" in source:
+        return "\r"
+    return "\n"
+
+
+def _normalize_newlines(text: str, newline: str) -> str:
+    """Normalize generated newlines without changing the source style."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", newline)
+
+
+def _comment_offsets(source: str) -> list[tuple[int, int]]:
+    """Return character ranges of comments, if the source is tokenizable."""
+    starts = _line_starts(source)
+    comments: list[tuple[int, int]] = []
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+        for token in tokens:
+            if token.type != tokenize.COMMENT:
+                continue
+            row, col = token.start
+            start = starts[row - 1] + col
+            comments.append((start, start + len(token.string)))
+    except (tokenize.TokenError, IndentationError):
+        # The source already parsed before transformation; returning no
+        # comments is only used to conservatively miss a comment boundary.
+        return []
+    return comments
+
+
+def _has_comment_in_range(source: str, start: int, end: int) -> bool:
+    """Return True when an edit range would destroy a comment."""
+    for comment_start, comment_end in _comment_offsets(source):
+        if comment_start < end and start < comment_end:
+            return True
+    return False
+
+
+def _apply_source_edits(source: str, edits: list[_SourceEdit]) -> str:
+    """Apply non-overlapping exact source edits.
+
+    Ambiguous, duplicate, or overlapping ranges are rejected.  The caller is
+    responsible for reparsing the result; this function never executes code.
+    """
+    ordered = sorted(edits, key=lambda edit: (edit.start, edit.end))
+    previous_end = -1
+    for edit in ordered:
+        if edit.start < 0 or edit.end <= edit.start or edit.end > len(source):
+            raise OverlappingSourceEditsError(
+                "Source edit range is outside the source or is empty"
+            )
+        if edit.start < previous_end:
+            raise OverlappingSourceEditsError(
+                "Source edits overlap or are nested; refusing an ambiguous rewrite"
+            )
+        previous_end = edit.end
+
+    pieces: list[str] = []
+    cursor = 0
+    for edit in ordered:
+        pieces.append(source[cursor:edit.start])
+        pieces.append(edit.replacement)
+        cursor = edit.end
+    pieces.append(source[cursor:])
+    return "".join(pieces)
 
 
 class CodeTransformer:
-    """Transforms source code based on safe optimization candidates."""
+    """Transforms source code based on verified optimization candidates."""
 
-    def __init__(self) -> None:
+    def __init__(self, policy: RulePolicy | None = None) -> None:
+        self.policy = policy if policy is not None else RulePolicy.default()
         self.analyzer = CodeAnalyzer("")
         self.safety_analyzer = SafetyAnalyzer()
-        self.verifier = EquivalenceVerifier()
+        self.verifier = EquivalenceVerifier(policy=self.policy)
 
-    def transform_candidate(self, candidate: CandidatePattern) -> str:
-        """Generate transformed code for a single candidate pattern."""
-        if candidate.rule_id == RuleID.LOOP_TO_COMP:
-            return self._transform_loop_to_comp(candidate)
-        elif candidate.rule_id == RuleID.DICT_GET:
-            return self._transform_dict_get(candidate)
-        elif candidate.rule_id == RuleID.LIST_TO_SET_IN:
-            return self._transform_list_to_set_in(candidate)
-        elif candidate.rule_id == RuleID.SET_COMP:
-            return self._transform_set_comp(candidate)
-        elif candidate.rule_id == RuleID.DICT_COMP:
-            return self._transform_dict_comp(candidate)
-        elif candidate.rule_id == RuleID.ANY_ALL_LOOP:
-            return self._transform_any_all_loop(candidate)
-        elif candidate.rule_id == RuleID.IDENTITY_COMPARE:
-            return self._transform_identity_compare(candidate)
-        else:
-            return candidate.original_code
+    def transform_candidate(
+        self,
+        candidate: CandidatePattern,
+        *,
+        source_code: str | None = None,
+    ) -> str:
+        """Generate a verified snippet for one candidate.
 
-    def _transform_loop_to_comp(self, candidate: CandidatePattern) -> str:
-        """Transform loop to list comprehension (or async comprehension)."""
-        metadata = candidate.metadata
-        target_var = candidate.target_variable
-        loop_var = metadata["loop_var"]
-        iterable_node = metadata["iterable_node"]
-        elt_node = metadata["elt_node"]
-        cond_node = metadata.get("cond_node")
-        is_async = metadata.get("is_async", False)
+        This is a public transformation boundary.  It requires the exact
+        original source, re-derives the candidate, enforces policy and safety,
+        requires sealed verification evidence, validates the final source, and
+        only then returns the transformed snippet.  It never writes files.
 
-        # Build the list comprehension
-        generators = [ast.comprehension(
-            target=ast.Name(id=loop_var, ctx=ast.Store()),
-            iter=iterable_node,
-            ifs=[cond_node] if cond_node else [],
-            is_async=1 if is_async else 0,
-        )]
+        The returned string is a report/preview value; callers must use
+        ``AnalysisResult.safe_proposals`` and evidence validation for apply.
+        """
+        if not isinstance(candidate.rule_id, RuleID):
+            raise PolicyViolation(PolicyDecision(
+                allowed=False,
+                status=PolicyStatus.UNKNOWN_RULE,
+                reason=f"Unknown transformation rule: {candidate.rule_id!r}",
+            ))
 
-        list_comp = ast.ListComp(
-            elt=elt_node,
-            generators=generators,
-        )
+        source = source_code if source_code is not None else candidate.source_code
+        if not isinstance(source, str) or not source:
+            raise PolicyViolation(PolicyDecision(
+                allowed=False,
+                status=PolicyStatus.INSUFFICIENT_EVIDENCE,
+                reason=(
+                    "A candidate cannot be transformed without its exact original "
+                    "source and source-derived evidence"
+                ),
+                rule_id=candidate.rule_id,
+            ))
 
-        assign = ast.Assign(
-            targets=[ast.Name(id=target_var, ctx=ast.Store())],
-            value=list_comp,
-        )
+        fresh = self._find_fresh_candidate(source, candidate)
+        if fresh is None:
+            raise PolicyViolation(PolicyDecision(
+                allowed=False,
+                status=PolicyStatus.INSUFFICIENT_EVIDENCE,
+                reason="Candidate does not belong to the supplied original source",
+                rule_id=candidate.rule_id,
+            ))
 
-        # Fix missing locations for unparse
-        ast.fix_missing_locations(assign)
-        return ast.unparse(assign)
+        plan = self._prepare_candidate(fresh, source)
+        if plan.evidence is None or plan.edit is None:
+            raise PolicyViolation(PolicyDecision(
+                allowed=False,
+                status=plan.proposal.policy_status,
+                reason=(
+                    plan.proposal.policy_reason
+                    or plan.proposal.verification_notes
+                    or "Candidate did not pass policy, safety, or verification"
+                ),
+                rule_id=plan.proposal.rule_id,
+            ))
 
-    def _transform_dict_get(self, candidate: CandidatePattern) -> str:
-        """Transform dict[key] with if/else to dict.get()."""
-        metadata = candidate.metadata
-        target_name = metadata["target_name"]
-        dict_node = metadata["dict_node"]
-        key_node = metadata["key_node"]
-        default_node = metadata["default_node"]
+        try:
+            transformed_source = _apply_source_edits(source, [plan.edit])
+            ast.parse(transformed_source)
+            final_evidence = self.verifier.finalize_evidence(
+                plan.evidence, fresh, source, transformed_source
+            )
+            plan.proposal.evidence = final_evidence
+            decision = self.policy.evaluate_application(
+                plan.proposal,
+                evidence=final_evidence,
+                original_source=source,
+                transformed_source=transformed_source,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed on all failures
+            raise PolicyViolation(PolicyDecision(
+                allowed=False,
+                status=PolicyStatus.INSUFFICIENT_EVIDENCE,
+                reason=f"Final source/evidence validation failed closed: {exc}",
+                rule_id=plan.proposal.rule_id,
+            )) from exc
 
-        call = ast.Call(
-            func=ast.Attribute(
-                value=dict_node,
-                attr="get",
-                ctx=ast.Load(),
-            ),
-            args=[key_node, default_node],
-            keywords=[],
-        )
+        if not decision.allowed:
+            plan.proposal.evidence = None
+            raise PolicyViolation(decision)
 
-        assign = ast.Assign(
-            targets=[ast.Name(id=target_name, ctx=ast.Store())],
-            value=call,
-        )
+        return plan.proposal.transformed_code
 
-        # Fix missing locations for unparse
-        ast.fix_missing_locations(assign)
-        return ast.unparse(assign)
+    def transform_source(
+        self, source_code: str, file_path: str = "<string>"
+    ) -> AnalysisResult:
+        """Transform source by applying only fully evidenced candidates.
 
-    def _transform_list_to_set_in(self, candidate: CandidatePattern) -> str:
-        """Transform 'x in [a, b, c]' to 'x in {a, b, c}'."""
-        metadata = candidate.metadata
-        compare_node = metadata["compare_node"]
-        left_node = metadata["left_node"]
-        op_node = metadata["op_node"]
-        list_node = metadata["list_node"]
-
-        # Deduplicate exact duplicate literals while preserving order
-        seen = set()
-        unique_elts = []
-        for elt in list_node.elts:
-            elt_repr = ast.dump(elt)
-            if elt_repr not in seen:
-                seen.add(elt_repr)
-                unique_elts.append(elt)
-
-        set_node = ast.Set(elts=unique_elts)
-
-        set_node = ast.Set(elts=unique_elts)
-
-        new_compare = ast.Compare(
-            left=left_node,
-            ops=[op_node],
-            comparators=[set_node],
-        )
-
-        # Fix missing locations for unparse
-        ast.fix_missing_locations(new_compare)
-        return ast.unparse(new_compare)
-
-    def _transform_set_comp(self, candidate: CandidatePattern) -> str:
-        """Transform set() + loop with add() to set comprehension."""
-        metadata = candidate.metadata
-        target_var = candidate.target_variable
-        loop_var = metadata["loop_var"]
-        iterable_node = metadata["iterable_node"]
-        elt_node = metadata["elt_node"]
-        cond_node = metadata.get("cond_node")
-        is_async = metadata.get("is_async", False)
-
-        # Build the set comprehension
-        generators = [ast.comprehension(
-            target=ast.Name(id=loop_var, ctx=ast.Store()),
-            iter=iterable_node,
-            ifs=[cond_node] if cond_node else [],
-            is_async=1 if is_async else 0,
-        )]
-
-        set_comp = ast.SetComp(
-            elt=elt_node,
-            generators=generators,
-        )
-
-        assign = ast.Assign(
-            targets=[ast.Name(id=target_var, ctx=ast.Store())],
-            value=set_comp,
-        )
-
-        ast.fix_missing_locations(assign)
-        return ast.unparse(assign)
-
-    def _transform_dict_comp(self, candidate: CandidatePattern) -> str:
-        """Transform dict() + loop with key-value assignments to dict comprehension."""
-        metadata = candidate.metadata
-        target_var = candidate.target_variable
-        key_var = metadata["key_var"]
-        val_var = metadata["val_var"]
-        iterable_node = metadata["iterable_node"]
-        is_async = metadata.get("is_async", False)
-
-        # Build the dict comprehension
-        generators = [ast.comprehension(
-            target=ast.Tuple(
-                elts=[ast.Name(id=key_var, ctx=ast.Store()), ast.Name(id=val_var, ctx=ast.Store())],
-                ctx=ast.Store()
-            ),
-            iter=iterable_node,
-            ifs=[],
-            is_async=1 if is_async else 0,
-        )]
-
-        dict_comp = ast.DictComp(
-            key=ast.Name(id=key_var, ctx=ast.Load()),
-            value=ast.Name(id=val_var, ctx=ast.Load()),
-            generators=generators,
-        )
-
-        assign = ast.Assign(
-            targets=[ast.Name(id=candidate.target_variable, ctx=ast.Store())],
-            value=dict_comp,
-        )
-
-        ast.fix_missing_locations(assign)
-        return ast.unparse(assign)
-
-    def _transform_any_all_loop(self, candidate: CandidatePattern) -> str:
-        """Transform boolean accumulator loop to any()/all() call."""
-        metadata = candidate.metadata
-        target_var = candidate.target_variable
-        loop_var = metadata["loop_var"]
-        iterable_node = metadata["iterable_node"]
-        cond_node = metadata["cond_node"]
-        is_any = metadata["is_any"]
-
-        # Build any() or all() call
-        func_name = "any" if metadata["is_any"] else "all"
-        generators = [ast.comprehension(
-            target=ast.Name(id=loop_var, ctx=ast.Store()),
-            iter=iterable_node,
-            ifs=[cond_node],
-            is_async=0,
-        )]
-
-        gen_exp = ast.GeneratorExp(
-            elt=ast.Constant(value=True),
-            generators=generators,
-        )
-
-        call = ast.Call(
-            func=ast.Name(id=func_name, ctx=ast.Load()),
-            args=[gen_exp],
-            keywords=[],
-        )
-
-        assign = ast.Assign(
-            targets=[ast.Name(id=candidate.target_variable, ctx=ast.Store())],
-            value=call,
-        )
-
-        ast.fix_missing_locations(assign)
-        return ast.unparse(assign)
-
-    def _transform_identity_compare(self, candidate: CandidatePattern) -> str:
-        """Transform ==/!= with None/True/False to is/is not."""
-        metadata = candidate.metadata
-        compare_node = metadata["compare_node"]
-        left_node = metadata["left_node"]
-        op_node = metadata["op_node"]
-        comparator_node = metadata["comparator_node"]
-
-        # Map ast.Eq/ast.NotEq to ast.Is/ast.IsNot
-        if isinstance(op_node, ast.Eq):
-            new_op = ast.Is()
-        elif isinstance(op_node, ast.NotEq):
-            new_op = ast.IsNot()
-        else:
-            return candidate.original_code  # Shouldn't happen
-
-        new_compare = ast.Compare(
-            left=left_node,
-            ops=[new_op],
-            comparators=[comparator_node],
-        )
-
-        ast.fix_missing_locations(new_compare)
-        return ast.unparse(new_compare)
-
-    def transform_source(self, source_code: str, file_path: str = "<string>") -> AnalysisResult:
-        """Transform source code by applying all safe AND verified candidates.
-        
-        Uses surgical source-line replacement to preserve comments, blank lines,
-        and formatting of untouched code.
+        The original source is never modified in place.  If any edit, overlap,
+        final parse, evidence-finalization, or application-policy check fails,
+        the returned transformed source is the untouched original.
         """
         self.analyzer = CodeAnalyzer(source_code)
         candidates = self.analyzer.find_candidates()
 
-        proposals: list[OptimizationProposal] = []
-        verified_candidates: list[CandidatePattern] = []
+        plans = [self._prepare_candidate(candidate, source_code) for candidate in candidates]
+        proposals = [plan.proposal for plan in plans]
 
-        # First pass: analyze safety, verify, and collect proposals
-        for candidate in candidates:
-            hazards = self.safety_analyzer.check_candidate(candidate)
+        accepted = [
+            plan
+            for plan in plans
+            if plan.evidence is not None
+            and plan.edit is not None
+            and plan.proposal.policy_status is PolicyStatus.ALLOWED
+            and not plan.proposal.hazards
+        ]
 
-            if hazards:
-                # Unsafe - blocked proposal
-                proposal = OptimizationProposal(
-                    rule_id=candidate.rule_id,
-                    description=f"Optimize {candidate.rule_id.value}",
-                    lineno=candidate.lineno,
-                    original_code=candidate.original_code,
-                    transformed_code=candidate.original_code,
-                    is_safe=False,
-                    hazards=hazards,
-                    verified=False,
-                    verification_notes="Blocked by SafetyAnalyzer",
-                    target_variable=candidate.target_variable,
-                )
-                proposals.append(proposal)
-            else:
-                # Safe - now verify equivalence
-                transformed_code = self.transform_candidate(candidate)
-                proposal = OptimizationProposal(
-                    rule_id=candidate.rule_id,
-                    description=f"Optimize {candidate.rule_id.value}",
-                    lineno=candidate.lineno,
-                    original_code=candidate.original_code,
-                    transformed_code=transformed_code,
-                    is_safe=True,
-                    hazards=[],
-                    verified=False,
-                    verification_notes="Pending verification",
-                    target_variable=candidate.target_variable,
-                    metadata=candidate.metadata,
-                )
+        # Reject every member of an overlapping/nested edit group.  Choosing an
+        # arbitrary inner or outer rewrite would silently change which source
+        # range wins; refusing the group is the conservative behavior.
+        overlapping: set[int] = set()
+        for index, plan in enumerate(accepted):
+            for other in accepted[index + 1:]:
+                if (
+                    plan.edit is not None
+                    and other.edit is not None
+                    and plan.edit.overlaps(other.edit)
+                ):
+                    overlapping.add(id(plan))
+                    overlapping.add(id(other))
+        if overlapping:
+            for plan in accepted:
+                if id(plan) in overlapping:
+                    plan.evidence = None
+                    plan.proposal.evidence = None
+                    plan.proposal.verified = False
+                    plan.proposal.verification_notes = (
+                        "Overlapping or nested source edits were detected; "
+                        "the ambiguous transformations were rejected"
+                    )
+                    plan.proposal.transformed_code = plan.candidate.original_code
+            accepted = [plan for plan in accepted if id(plan) not in overlapping]
 
-                # Verify equivalence
-                verified, notes = self.verifier.verify_proposal(proposal)
-                proposal.verified = verified
-                proposal.verification_notes = notes
-
-                proposals.append(proposal)
-
-                if verified:
-                    verified_candidates.append(candidate)
-                else:
-                    # Verification failed - rollback: don't transform this candidate
-                    proposal.transformed_code = candidate.original_code
-
-        # Second pass: surgical source-line replacement for verified candidates
-        if verified_candidates:
-            # Sort in reverse order (bottom-to-top) so line numbers don't shift
-            verified_candidates.sort(key=lambda c: c.lineno, reverse=True)
-            
-            # Split source into lines
-            lines = source_code.splitlines()
-            
-            # Build a map from candidate key to its transformed code
-            # Use tuple key since CandidatePattern is not hashable
-            candidate_to_transformed = {}
-            for proposal in proposals:
-                if proposal.is_safe and proposal.verified:
-                    # Find the matching candidate
-                    for cand in verified_candidates:
-                        if (cand.rule_id == proposal.rule_id and 
-                            cand.lineno == proposal.lineno and
-                            cand.original_code == proposal.original_code):
-                            key = (cand.rule_id, cand.lineno, cand.end_lineno, cand.original_code)
-                            candidate_to_transformed[key] = proposal.transformed_code
-                            break
-            
-            for candidate in verified_candidates:
-                key = (candidate.rule_id, candidate.lineno, candidate.end_lineno, candidate.original_code)
-                self._apply_surgical_replacement(lines, candidate, candidate_to_transformed.get(key, candidate.original_code))
-            
-            transformed_source = "\n".join(lines)
-        else:
-            transformed_source = source_code
-
-        # Final whole-file syntax guard: verify the transformed source is valid Python
-        if transformed_source != source_code:
+        transformed_source = source_code
+        if accepted:
+            edits = [plan.edit for plan in accepted if plan.edit is not None]
             try:
-                ast.parse(transformed_source)
-            except SyntaxError as e:
-                # If the transformed source has a syntax error, roll back to original
+                candidate_source = _apply_source_edits(source_code, edits)
+                ast.parse(candidate_source)
+            except Exception as exc:  # noqa: BLE001 - rollback all changes
+                for plan in plans:
+                    if plan.proposal.evidence is not None:
+                        plan.proposal.evidence = None
+                        plan.proposal.verified = False
+                        plan.proposal.verification_notes = (
+                            f"Source edit or final syntax validation failed closed: {exc}"
+                        )
+                        plan.proposal.transformed_code = plan.candidate.original_code
                 transformed_source = source_code
-                # Update all proposals to mark them as not verified
-                for proposal in proposals:
-                    if proposal.is_safe and proposal.verified:
-                        proposal.verified = False
-                        proposal.verification_notes = f"Syntax error in transformed code: {e}"
-                        proposal.transformed_code = proposal.original_code
+            else:
+                try:
+                    finalized: list[tuple[_CandidatePlan, VerificationEvidence]] = []
+                    for plan in accepted:
+                        assert plan.evidence is not None
+                        final_evidence = self.verifier.finalize_evidence(
+                            plan.evidence,
+                            plan.candidate,
+                            source_code,
+                            candidate_source,
+                        )
+                        decision = self.policy.evaluate_application(
+                            plan.proposal,
+                            evidence=final_evidence,
+                            original_source=source_code,
+                            transformed_source=candidate_source,
+                        )
+                        if not decision.allowed:
+                            raise PolicyViolation(decision)
+                        finalized.append((plan, final_evidence))
+                except Exception as exc:  # noqa: BLE001 - rollback all changes
+                    for plan in plans:
+                        if plan.proposal.evidence is not None:
+                            plan.proposal.evidence = None
+                            plan.proposal.verified = False
+                            plan.proposal.verification_notes = (
+                                f"Final evidence/application policy validation failed closed: {exc}"
+                            )
+                            plan.proposal.transformed_code = plan.candidate.original_code
+                    transformed_source = source_code
+                else:
+                    for plan, final_evidence in finalized:
+                        plan.proposal.evidence = final_evidence
+                        plan.proposal.verified = True
+                        plan.proposal.policy_status = PolicyStatus.ALLOWED
+                        plan.proposal.policy_reason = ""
+                        plan.proposal.verification_notes = final_evidence.notes
+                    transformed_source = candidate_source
 
         return AnalysisResult(
             file_path=file_path,
@@ -382,214 +391,200 @@ class CodeTransformer:
             proposals=proposals,
         )
 
-    def _apply_surgical_replacement(self, lines: list[str], candidate: CandidatePattern, transformed_code: str) -> None:
-        """Surgically replace source lines for a verified candidate.
-        
-        Preserves comments, blank lines, and formatting of untouched code.
-        """
-        start_line = candidate.lineno - 1  # 0-indexed
-        end_line = candidate.end_lineno - 1  # 0-indexed (inclusive)
-        
-        # Get the indentation of the first line
-        first_line = lines[start_line]
-        indent = first_line[:len(first_line) - len(first_line.lstrip())]
-        
-        # Indent the transformed code to match the original indentation
-        transformed_lines = [indent + line for line in transformed_code.splitlines()]
-        
-        if candidate.rule_id == RuleID.LIST_TO_SET_IN:
-            # For LIST_TO_SET_IN, we need to replace only the list part within the line
-            self._replace_list_to_set_in_place(lines, start_line, end_line, transformed_code, candidate)
-        else:
-            # For LOOP_TO_COMP and DICT_GET, replace the entire line range
-            lines[start_line:end_line + 1] = transformed_lines
+    # ------------------------------------------------------------------
+    # Internal candidate preparation
+    # ------------------------------------------------------------------
+    def _find_fresh_candidate(
+        self, source_code: str, claim: CandidatePattern
+    ) -> CandidatePattern | None:
+        if claim.source_code and claim.source_code != source_code:
+            return None
+        if claim.source_digest and claim.source_digest != _digest_source(source_code):
+            return None
+        candidates = CodeAnalyzer(source_code).find_candidates()
+        for candidate in candidates:
+            if (
+                candidate.rule_id is claim.rule_id
+                and candidate.lineno == claim.lineno
+                and candidate.end_lineno == claim.end_lineno
+                and candidate.original_code == claim.original_code
+                and candidate.target_variable == claim.target_variable
+            ):
+                return candidate
+        return None
 
-    def _replace_list_to_set_in_place(self, lines: list[str], start_line: int, end_line: int, transformed_code: str, candidate: CandidatePattern) -> None:
-        """Replace only the list literal with set literal within the same line(s) using AST node coordinates.
-        
-        Uses the exact AST node coordinates (lineno, col_offset, end_lineno, end_col_offset)
-        from the list_node to precisely replace only the list literal with the set literal.
-        """
-        # Get the list_node from candidate metadata
-        list_node = candidate.metadata.get("list_node")
-        if not list_node or not hasattr(list_node, 'lineno') or not hasattr(list_node, 'col_offset'):
-            # Fallback to old behavior if coordinates not available
-            first_line = lines[start_line]
-            indent = first_line[:len(first_line) - len(first_line.lstrip())]
-            transformed_lines = [first_line[:len(first_line) - len(first_line.lstrip())] + transformed_code]
-            lines[start_line:end_line + 1] = transformed_lines
-            return
-        
-        # Build the set literal string from the transformed_code
-        # The transformed_code is the full compare expression like "x in {1, 2, 3}"
-        # We need to extract just the set literal part
-        import re
-        set_match = re.search(r'\{[^}]+\}', transformed_code)
-        if not set_match:
-            # Fallback: just replace the whole line with transformed code (with indent)
-            first_line = lines[start_line]
-            indent = first_line[:len(first_line) - len(first_line.lstrip())]
-            transformed_lines = [indent + transformed_code]
-            lines[start_line:end_line + 1] = transformed_lines
-            return
-        
-        set_literal = set_match.group(0)
-        
-        # Get exact coordinates from the AST node
-        # Note: lineno is 1-indexed, col_offset is 0-indexed UTF-8 byte offset
-        start_lineno = list_node.lineno
-        start_byte = list_node.col_offset
-        end_lineno = getattr(list_node, 'end_lineno', list_node.lineno)
-        end_byte = getattr(list_node, 'end_col_offset', list_node.col_offset)
-        
-        # Convert to 0-indexed line indices
-        start_idx = start_lineno - 1
-        end_idx = end_lineno - 1
-        
-        if start_idx == end_idx:
-            # Single line replacement
-            line = lines[start_idx]
-            # Convert byte offsets to character indices
-            start_col = _byte_to_char_idx(line, start_byte)
-            end_col = _byte_to_char_idx(line, end_byte)
-            # Ensure column offsets are within bounds
-            if 0 <= start_col <= len(line) and 0 <= end_col <= len(line):
-                new_line = line[:start_col] + set_literal + line[end_col:]
-                lines[start_idx] = new_line
-            else:
-                # Fallback
-                first_line = lines[start_idx]
-                indent = first_line[:len(first_line) - len(first_line.lstrip())]
-                transformed_lines = [indent + transformed_code]
-                lines[start_idx] = transformed_lines[0]
-        else:
-            # Multi-line list literal - replace across lines
-            # First line: everything before start_col + set_literal
-            first_line = lines[start_idx]
-            start_col = _byte_to_char_idx(first_line, start_byte)
-            if 0 <= start_col <= len(first_line):
-                new_first = first_line[:start_col] + set_literal
-                lines[start_idx] = new_first
-            else:
-                lines[start_idx] = set_literal
-            
-            # Middle lines (if any): remove entirely (they were part of the list)
-            for i in range(start_idx + 1, end_idx):
-                if i < len(lines):
-                    lines[i] = ""
-            
-            # Last line: everything after end_col
-            if end_idx < len(lines):
-                last_line = lines[end_idx]
-                end_col = _byte_to_char_idx(last_line, end_byte)
-                if end_col <= len(last_line):
-                    new_last = last_line[end_col:]
-                    lines[end_idx] = new_last
-                else:
-                    lines[end_idx] = ""
+    def _prepare_candidate(
+        self, candidate: CandidatePattern, source_code: str
+    ) -> _CandidatePlan:
+        hazards = self.safety_analyzer.check_candidate(candidate)
+        rule_decision = self.policy.evaluate_rule(candidate.rule_id)
+        policy_status = (
+            PolicyStatus.ALLOWED if rule_decision.allowed else rule_decision.status
+        )
+        policy_reason = "" if rule_decision.allowed else rule_decision.reason
 
-    def _rewrite_loop_to_comp(self, tree: ast.AST, candidate: CandidatePattern) -> None:
-        """Replace assign + for loop with list comprehension assignment."""
+        proposal = OptimizationProposal(
+            rule_id=candidate.rule_id,
+            description=f"Optimize {candidate.rule_id.value}",
+            lineno=candidate.lineno,
+            original_code=candidate.original_code,
+            transformed_code=candidate.original_code,
+            is_safe=not hazards,
+            hazards=list(hazards),
+            verified=False,
+            target_variable=candidate.target_variable,
+            metadata=candidate.metadata,
+            policy_status=policy_status,
+            policy_reason=policy_reason,
+        )
+
+        if hazards:
+            proposal.verification_notes = "Blocked by SafetyAnalyzer"
+            return _CandidatePlan(candidate, proposal)
+
+        if not rule_decision.allowed:
+            proposal.verification_notes = policy_reason
+            return _CandidatePlan(candidate, proposal)
+
+        try:
+            transformed_code = self._render_candidate(candidate)
+        except Exception as exc:  # noqa: BLE001 - rendering failure fails closed
+            proposal.is_safe = False
+            proposal.verification_notes = f"Transformation rendering failed closed: {exc}"
+            return _CandidatePlan(candidate, proposal)
+
+        proposal.transformed_code = transformed_code
+        verification: VerificationResult = self.verifier.verify_candidate(
+            candidate, source_code, transformed_code
+        )
+        proposal.verified = verification.verified
+        proposal.verification_notes = verification.notes
+        if not verification.verified or verification.evidence is None:
+            proposal.transformed_code = candidate.original_code
+            proposal.evidence = None
+            return _CandidatePlan(candidate, proposal)
+
+        try:
+            edit = self._edit_for_candidate(candidate, transformed_code, source_code)
+        except Exception as exc:  # noqa: BLE001 - edit construction fails closed
+            proposal.verified = False
+            proposal.verification_notes = f"Source edit construction failed closed: {exc}"
+            proposal.transformed_code = candidate.original_code
+            return _CandidatePlan(candidate, proposal)
+
+        if edit is None:
+            proposal.verified = False
+            proposal.verification_notes = (
+                "No unambiguous source edit could be constructed; transformation rejected"
+            )
+            proposal.transformed_code = candidate.original_code
+            return _CandidatePlan(candidate, proposal)
+
+        if _has_comment_in_range(source_code, edit.start, edit.end):
+            proposal.verified = False
+            proposal.evidence = None
+            proposal.verification_notes = (
+                "Candidate range contains a comment; conservative source preservation "
+                "rejects the transformation"
+            )
+            proposal.transformed_code = candidate.original_code
+            return _CandidatePlan(candidate, proposal)
+
+        return _CandidatePlan(candidate, proposal, verification.evidence, edit)
+
+    def _render_candidate(self, candidate: CandidatePattern) -> str:
+        """Render a candidate without policy or safety checks.
+
+        This is a private pure renderer.  It is not a public application
+        boundary and must not be used as one.
+        """
+        if candidate.rule_id is RuleID.LOOP_TO_COMP:
+            return self._render_loop_to_comp(candidate)
+        if candidate.rule_id is RuleID.DICT_GET:
+            return self._render_dict_get(candidate)
+        if candidate.rule_id is RuleID.LIST_TO_SET_IN:
+            return self._render_list_to_set_in(candidate)
+        if candidate.rule_id is RuleID.SET_COMP:
+            return self._render_set_comp(candidate)
+        if candidate.rule_id is RuleID.DICT_COMP:
+            return self._render_dict_comp(candidate)
+        if candidate.rule_id is RuleID.ANY_ALL_LOOP:
+            return self._render_any_all_loop(candidate)
+        if candidate.rule_id is RuleID.IDENTITY_COMPARE:
+            return self._render_identity_compare(candidate)
+        raise ValueError(f"No transformer implementation for rule: {candidate.rule_id!r}")
+
+    def _render_loop_to_comp(self, candidate: CandidatePattern) -> str:
         metadata = candidate.metadata
-        assign_node = metadata["assign_node"]
-        for_node = metadata["for_node"]
         target_var = candidate.target_variable
         loop_var = metadata["loop_var"]
         iterable_node = metadata["iterable_node"]
         elt_node = metadata["elt_node"]
         cond_node = metadata.get("cond_node")
+        is_async = metadata.get("is_async", False)
+        if not (
+            isinstance(target_var, str)
+            and isinstance(loop_var, str)
+            and isinstance(iterable_node, ast.expr)
+            and isinstance(elt_node, ast.expr)
+            and (cond_node is None or isinstance(cond_node, ast.expr))
+        ):
+            raise ValueError("Invalid LOOP_TO_COMP metadata")
 
-        # Find the statement list containing both nodes
-        parent_list = self._find_statement_list(tree, assign_node, for_node)
-        if parent_list is None:
-            return
-
-        # Find indices of both statements
-        assign_idx = None
-        for_idx = None
-        for i, stmt in enumerate(parent_list):
-            if stmt is assign_node:
-                assign_idx = i
-            if stmt is for_node:
-                for_idx = i
-
-        if assign_idx is None or for_idx is None or for_idx != assign_idx + 1:
-            return
-
-        # Build list comprehension
-        generators = [ast.comprehension(
+        generator = ast.comprehension(
             target=ast.Name(id=loop_var, ctx=ast.Store()),
             iter=iterable_node,
-            ifs=[cond_node] if cond_node else [],
-            is_async=0,
-        )]
-
-        list_comp = ast.ListComp(
-            elt=elt_node,
-            generators=generators,
+            ifs=[cond_node] if cond_node is not None else [],
+            is_async=1 if is_async else 0,
         )
-
-        new_assign = ast.Assign(
+        assign = ast.Assign(
             targets=[ast.Name(id=target_var, ctx=ast.Store())],
-            value=list_comp,
+            value=ast.ListComp(elt=elt_node, generators=[generator]),
         )
-        ast.copy_location(new_assign, assign_node)
+        ast.fix_missing_locations(assign)
+        return ast.unparse(assign)
 
-        # Replace both statements with the new assignment
-        parent_list[assign_idx:for_idx + 1] = [new_assign]
-
-    def _rewrite_dict_get(self, tree: ast.AST, candidate: CandidatePattern) -> None:
-        """Replace if/else with dict.get() assignment."""
+    def _render_dict_get(self, candidate: CandidatePattern) -> str:
         metadata = candidate.metadata
-        if_node = metadata["if_node"]
         target_name = metadata["target_name"]
         dict_node = metadata["dict_node"]
         key_node = metadata["key_node"]
         default_node = metadata["default_node"]
-
-        # Find the statement list containing the if_node
-        parent_list = self._find_statement_list(tree, if_node)
-        if parent_list is None:
-            return
-
-        if_idx = None
-        for i, stmt in enumerate(parent_list):
-            if stmt is if_node:
-                if_idx = i
-                break
-
-        if if_idx is None:
-            return
-
-        # Build dict.get() call
+        if not (
+            isinstance(target_name, str)
+            and isinstance(dict_node, ast.expr)
+            and isinstance(key_node, ast.expr)
+            and isinstance(default_node, ast.expr)
+        ):
+            raise ValueError("Invalid DICT_GET metadata")
         call = ast.Call(
-            func=ast.Attribute(
-                value=dict_node,
-                attr="get",
-                ctx=ast.Load(),
-            ),
+            func=ast.Attribute(value=dict_node, attr="get", ctx=ast.Load()),
             args=[key_node, default_node],
             keywords=[],
         )
-
-        new_assign = ast.Assign(
+        assign = ast.Assign(
             targets=[ast.Name(id=target_name, ctx=ast.Store())],
             value=call,
         )
-        ast.copy_location(new_assign, if_node)
+        ast.fix_missing_locations(assign)
+        return ast.unparse(assign)
 
-        # Replace if statement with assignment
-        parent_list[if_idx] = new_assign
-
-    def _rewrite_list_to_set_in(self, tree: ast.AST, candidate: CandidatePattern) -> None:
-        """Replace list literal with set literal in compare node."""
+    def _render_list_to_set_in(self, candidate: CandidatePattern) -> str:
         metadata = candidate.metadata
         compare_node = metadata["compare_node"]
+        left_node = metadata["left_node"]
+        op_node = metadata["op_node"]
         list_node = metadata["list_node"]
+        if not (
+            isinstance(compare_node, ast.Compare)
+            and isinstance(left_node, ast.expr)
+            and isinstance(op_node, (ast.In, ast.NotIn))
+            and isinstance(list_node, ast.List)
+        ):
+            raise ValueError("Invalid LIST_TO_SET_IN metadata")
 
-        # Deduplicate exact duplicate literals while preserving order
-        seen = set()
-        unique_elts = []
+        seen: set[str] = set()
+        unique_elts: list[ast.expr] = []
         for elt in list_node.elts:
             elt_repr = ast.dump(elt)
             if elt_repr not in seen:
@@ -597,25 +592,199 @@ class CodeTransformer:
                 unique_elts.append(elt)
 
         set_node = ast.Set(elts=unique_elts)
-        ast.copy_location(set_node, list_node)
+        new_compare = ast.Compare(
+            left=left_node,
+            ops=[op_node],
+            comparators=[set_node],
+        )
+        ast.fix_missing_locations(new_compare)
+        return ast.unparse(new_compare)
 
-        # Replace the list node with set node in the compare node's comparators
-        for i, comp in enumerate(compare_node.comparators):
-            if comp is list_node:
-                compare_node.comparators[i] = set_node
-                break
+    def _render_set_comp(self, candidate: CandidatePattern) -> str:
+        metadata = candidate.metadata
+        target_var = candidate.target_variable
+        loop_var = metadata["loop_var"]
+        iterable_node = metadata["iterable_node"]
+        elt_node = metadata["elt_node"]
+        cond_node = metadata.get("cond_node")
+        is_async = metadata.get("is_async", False)
+        if not (
+            isinstance(target_var, str)
+            and isinstance(loop_var, str)
+            and isinstance(iterable_node, ast.expr)
+            and isinstance(elt_node, ast.expr)
+            and (cond_node is None or isinstance(cond_node, ast.expr))
+        ):
+            raise ValueError("Invalid SET_COMP metadata")
+        generator = ast.comprehension(
+            target=ast.Name(id=loop_var, ctx=ast.Store()),
+            iter=iterable_node,
+            ifs=[cond_node] if cond_node is not None else [],
+            is_async=1 if is_async else 0,
+        )
+        assign = ast.Assign(
+            targets=[ast.Name(id=target_var, ctx=ast.Store())],
+            value=ast.SetComp(elt=elt_node, generators=[generator]),
+        )
+        ast.fix_missing_locations(assign)
+        return ast.unparse(assign)
 
-    def _find_statement_list(self, tree: ast.AST, *target_nodes: ast.AST) -> list[ast.AST] | None:
-        """Find the statement list (body) that contains all target nodes."""
-        # Common containers with 'body' attribute
-        for node in ast.walk(tree):
-            if hasattr(node, "body") and isinstance(node.body, list):
-                body = node.body
-                if all(any(t is stmt for stmt in body) for t in target_nodes):
-                    return body
-            # Also check orelse for if/while/for
-            if hasattr(node, "orelse") and isinstance(node.orelse, list):
-                orelse = node.orelse
-                if all(any(t is stmt for stmt in orelse) for t in target_nodes):
-                    return orelse
-        return None
+    def _render_dict_comp(self, candidate: CandidatePattern) -> str:
+        metadata = candidate.metadata
+        target_var = candidate.target_variable
+        key_var = metadata["key_var"]
+        val_var = metadata["val_var"]
+        iterable_node = metadata["iterable_node"]
+        value_node = metadata.get("value_node")
+        is_async = metadata.get("is_async", False)
+        if not (
+            isinstance(target_var, str)
+            and isinstance(key_var, str)
+            and isinstance(val_var, str)
+            and isinstance(iterable_node, ast.expr)
+            and isinstance(value_node, ast.expr)
+        ):
+            raise ValueError("Invalid DICT_COMP metadata")
+        generator = ast.comprehension(
+            target=ast.Tuple(
+                elts=[
+                    ast.Name(id=key_var, ctx=ast.Store()),
+                    ast.Name(id=val_var, ctx=ast.Store()),
+                ],
+                ctx=ast.Store(),
+            ),
+            iter=iterable_node,
+            ifs=[],
+            is_async=1 if is_async else 0,
+        )
+        assign = ast.Assign(
+            targets=[ast.Name(id=target_var, ctx=ast.Store())],
+            value=ast.DictComp(
+                key=ast.Name(id=key_var, ctx=ast.Load()),
+                value=value_node,
+                generators=[generator],
+            ),
+        )
+        ast.fix_missing_locations(assign)
+        return ast.unparse(assign)
+
+    def _render_any_all_loop(self, candidate: CandidatePattern) -> str:
+        metadata = candidate.metadata
+        target_var = candidate.target_variable
+        loop_var = metadata["loop_var"]
+        iterable_node = metadata["iterable_node"]
+        cond_node = metadata["cond_node"]
+        if not (
+            isinstance(target_var, str)
+            and isinstance(loop_var, str)
+            and isinstance(iterable_node, ast.expr)
+            and isinstance(cond_node, ast.expr)
+        ):
+            raise ValueError("Invalid ANY_ALL_LOOP metadata")
+        func_name = "any" if metadata.get("is_any") else "all"
+        generator = ast.comprehension(
+            target=ast.Name(id=loop_var, ctx=ast.Store()),
+            iter=iterable_node,
+            ifs=[cond_node],
+            is_async=0,
+        )
+        call = ast.Call(
+            func=ast.Name(id=func_name, ctx=ast.Load()),
+            args=[ast.GeneratorExp(elt=ast.Constant(value=True), generators=[generator])],
+            keywords=[],
+        )
+        assign = ast.Assign(
+            targets=[ast.Name(id=target_var, ctx=ast.Store())],
+            value=call,
+        )
+        ast.fix_missing_locations(assign)
+        return ast.unparse(assign)
+
+    def _render_identity_compare(self, candidate: CandidatePattern) -> str:
+        metadata = candidate.metadata
+        left_node = metadata["left_node"]
+        op_node = metadata["op_node"]
+        comparator_node = metadata["comparator_node"]
+        if not (
+            isinstance(left_node, ast.expr)
+            and isinstance(op_node, (ast.Eq, ast.NotEq))
+            and isinstance(comparator_node, ast.Constant)
+        ):
+            raise ValueError("Invalid IDENTITY_COMPARE metadata")
+        new_op: ast.cmpop = ast.Is() if isinstance(op_node, ast.Eq) else ast.IsNot()
+        new_compare = ast.Compare(
+            left=left_node,
+            ops=[new_op],
+            comparators=[comparator_node],
+        )
+        ast.fix_missing_locations(new_compare)
+        return ast.unparse(new_compare)
+
+    def _edit_for_candidate(
+        self,
+        candidate: CandidatePattern,
+        transformed_code: str,
+        source_code: str,
+    ) -> _SourceEdit | None:
+        """Build an exact source edit for a verified candidate."""
+        newline = _detect_newline(source_code)
+
+        if candidate.rule_id is RuleID.LIST_TO_SET_IN:
+            list_node = candidate.metadata.get("list_node")
+            if not isinstance(list_node, ast.List):
+                return None
+            seen: set[str] = set()
+            unique_elts: list[ast.expr] = []
+            for elt in list_node.elts:
+                key = ast.dump(elt)
+                if key not in seen:
+                    seen.add(key)
+                    unique_elts.append(elt)
+            set_node = ast.Set(elts=unique_elts)
+            ast.fix_missing_locations(set_node)
+            replacement = ast.unparse(set_node)
+            start, end = _node_offsets(source_code, list_node)
+            return _SourceEdit(
+                start=start,
+                end=end,
+                replacement=replacement,
+                rule_id=candidate.rule_id,
+                lineno=candidate.lineno,
+                end_lineno=candidate.end_lineno,
+            )
+
+        if candidate.rule_id is RuleID.IDENTITY_COMPARE:
+            compare_node = candidate.metadata.get("compare_node")
+            if not isinstance(compare_node, ast.Compare):
+                return None
+            start, end = _node_offsets(source_code, compare_node)
+            return _SourceEdit(
+                start=start,
+                end=end,
+                replacement=transformed_code,
+                rule_id=candidate.rule_id,
+                lineno=candidate.lineno,
+                end_lineno=candidate.end_lineno,
+            )
+
+        # Whole-statement rules replace the original statement lines but keep
+        # the line-ending sequence after the candidate untouched.
+        starts = _line_starts(source_code)
+        if candidate.lineno < 1 or candidate.end_lineno > len(starts):
+            return None
+        start = starts[candidate.lineno - 1]
+        end = _line_content_end(source_code, starts[candidate.end_lineno - 1])
+        first_line_end = _line_content_end(source_code, start)
+        first_line = source_code[start:first_line_end]
+        indent = first_line[:len(first_line) - len(first_line.lstrip())]
+        rendered_lines = transformed_code.splitlines() or [transformed_code]
+        replacement = newline.join(indent + line for line in rendered_lines)
+        replacement = _normalize_newlines(replacement, newline)
+        return _SourceEdit(
+            start=start,
+            end=end,
+            replacement=replacement,
+            rule_id=candidate.rule_id,
+            lineno=candidate.lineno,
+            end_lineno=candidate.end_lineno,
+        )

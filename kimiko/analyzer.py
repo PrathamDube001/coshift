@@ -5,7 +5,9 @@ candidate patterns that could be optimized.
 """
 
 import ast
+import hashlib
 import textwrap
+
 from kimiko.models import CandidatePattern, RuleID
 
 
@@ -22,7 +24,7 @@ class CodeAnalyzer:
         candidates: list[CandidatePattern] = []
         self._traverse(self.tree, candidates, enclosing_scope=None, parent=None)
 
-        # Deduplicate candidates by (rule_id, lineno, end_lineno, original_code) while preserving order
+        # Deduplicate by (rule_id, lineno, end_lineno, original_code), preserving order.
         seen = set()
         unique_candidates = []
         for c in candidates:
@@ -30,6 +32,12 @@ class CodeAnalyzer:
             if key not in seen:
                 seen.add(key)
                 unique_candidates.append(c)
+        # Attach the exact source and digest so downstream verification can
+        # reject candidates that do not belong to the source they claim.
+        source_digest = hashlib.sha256(self.source_code.encode("utf-8")).hexdigest()
+        for candidate in unique_candidates:
+            candidate.source_code = self.source_code
+            candidate.source_digest = source_digest
         return unique_candidates
 
     def _get_source_segment(self, node: ast.AST) -> str:
@@ -38,7 +46,7 @@ class CodeAnalyzer:
 
     def _extract_clean_source(self, start_lineno: int, end_lineno: int) -> str:
         """Extract clean source lines with consistent base indentation (dedented).
-        
+
         This ensures multi-line patterns (like if/else blocks) have consistent
         base indentation of 0, which is required for ast.parse() to work correctly.
         """
@@ -68,8 +76,21 @@ class CodeAnalyzer:
     ) -> None:
         """Recursively traverse the AST."""
         # Check for patterns at this node
-        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.If, ast.For, ast.While, ast.With, ast.AsyncWith, ast.Try)):
-            self._check_block_statements(node, candidates, enclosing_scope or node, parent)
+        block_types = (
+            ast.Module,
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.If,
+            ast.For,
+            ast.While,
+            ast.With,
+            ast.AsyncWith,
+            ast.Try,
+        )
+        if isinstance(node, block_types):
+            self._check_block_statements(
+                node, candidates, enclosing_scope or node, parent
+            )
 
         # Recurse into children
         for child in ast.iter_child_nodes(node):
@@ -85,34 +106,35 @@ class CodeAnalyzer:
         """Check consecutive statements in a block for patterns."""
         # Collect all statement lists to check
         statement_lists = []
-        
+
         # Main body (for all block types)
         body = getattr(block_node, "body", [])
         if body:
             statement_lists.append(body)
-        
-        # orelse (for if, for, while, try) - but NOT for ast.If (elif chains are handled by top-level if)
+
+        # orelse (for if, for, while, try), but not for ast.If: elif chains
+        # are handled by the top-level if.
         orelse = getattr(block_node, "orelse", [])
         if orelse and not isinstance(block_node, ast.If):
             statement_lists.append(orelse)
-        
+
         # finalbody (for try - finally block)
         finalbody = getattr(block_node, "finalbody", [])
         if finalbody:
             statement_lists.append(finalbody)
-        
+
         # handlers (for try - except blocks)
         handlers = getattr(block_node, "handlers", [])
         for handler in handlers:
             handler_body = getattr(handler, "body", [])
             if handler_body:
                 statement_lists.append(handler_body)
-        
+
         # Check each statement list for patterns
         for body in statement_lists:
             if not body:
                 continue
-            
+
             # Check for LOOP_TO_COMP pattern (two consecutive statements)
             for i in range(len(body) - 1):
                 stmt1 = body[i]
@@ -132,7 +154,7 @@ class CodeAnalyzer:
             # Check for LIST_TO_SET_IN pattern (compare nodes)
             for stmt in body:
                 self._detect_list_to_set_in_recursive(stmt, candidates, enclosing_scope)
-            
+
             # Check for SET_COMP pattern (set comprehension)
             for i in range(len(body) - 1):
                 stmt1 = body[i]
@@ -140,7 +162,7 @@ class CodeAnalyzer:
                 candidate = self._detect_set_comp(stmt1, stmt2, body[i + 2:], enclosing_scope)
                 if candidate:
                     candidates.append(candidate)
-            
+
             # Check for DICT_COMP pattern (dict comprehension)
             for i in range(len(body) - 1):
                 stmt1 = body[i]
@@ -148,7 +170,7 @@ class CodeAnalyzer:
                 candidate = self._detect_dict_comp(stmt1, stmt2, body[i + 2:], enclosing_scope)
                 if candidate:
                     candidates.append(candidate)
-            
+
             # Check for ANY_ALL_LOOP pattern (any/all loop)
             for i in range(len(body) - 1):
                 stmt1 = body[i]
@@ -173,7 +195,11 @@ class CodeAnalyzer:
         if not (isinstance(stmt1, ast.Assign) and len(stmt1.targets) == 1):
             return None
         target = stmt1.targets[0]
-        if not (isinstance(target, ast.Name) and isinstance(stmt1.value, ast.List) and not stmt1.value.elts):
+        if not (
+            isinstance(target, ast.Name)
+            and isinstance(stmt1.value, ast.List)
+            and not stmt1.value.elts
+        ):
             return None
         target_var = target.id
 
@@ -197,13 +223,15 @@ class CodeAnalyzer:
 
         # Case A: target.append(elt_expr)
         if self._is_append_call(body_stmt, target_var):
-            elt_node = body_stmt.value.args[0] if body_stmt.value.args else None
+            if isinstance(body_stmt, ast.Expr) and isinstance(body_stmt.value, ast.Call):
+                elt_node = body_stmt.value.args[0] if body_stmt.value.args else None
         # Case B: if cond: target.append(elt_expr)
         elif isinstance(body_stmt, ast.If) and not body_stmt.orelse and len(body_stmt.body) == 1:
             if_stmt = body_stmt.body[0]
             if self._is_append_call(if_stmt, target_var):
                 cond_node = body_stmt.test
-                elt_node = if_stmt.value.args[0] if if_stmt.value.args else None
+                if isinstance(if_stmt, ast.Expr) and isinstance(if_stmt.value, ast.Call):
+                    elt_node = if_stmt.value.args[0] if if_stmt.value.args else None
         else:
             return None
 
@@ -296,7 +324,7 @@ class CodeAnalyzer:
 
         # Check slice matches key (support both Name and Constant)
         key_id = key_node.id if isinstance(key_node, ast.Name) else key_node.value
-        slice_id = None
+        slice_id: object = None
         if isinstance(if_value.slice, ast.Name):
             slice_id = if_value.slice.id
         elif isinstance(if_value.slice, ast.Constant):
@@ -312,7 +340,9 @@ class CodeAnalyzer:
             return None
         default_node = else_node.value
 
-        original_code = self._extract_clean_source(if_node.lineno, if_node.end_lineno or if_node.lineno)
+        original_code = self._extract_clean_source(
+            if_node.lineno, if_node.end_lineno or if_node.lineno
+        )
 
         return CandidatePattern(
             rule_id=RuleID.DICT_GET,
@@ -394,7 +424,7 @@ class CodeAnalyzer:
         if not (isinstance(stmt1, ast.Assign) and len(stmt1.targets) == 1):
             return None
         target = stmt1.targets[0]
-        if not (isinstance(target, ast.Name) and 
+        if not (isinstance(target, ast.Name) and
                 isinstance(stmt1.value, ast.Call) and
                 isinstance(stmt1.value.func, ast.Name) and
                 stmt1.value.func.id == "set" and
@@ -422,13 +452,15 @@ class CodeAnalyzer:
 
         # Case A: target.add(elt_expr)
         if self._is_add_call(body_stmt, target_var, "add"):
-            elt_node = body_stmt.value.args[0] if body_stmt.value.args else None
+            if isinstance(body_stmt, ast.Expr) and isinstance(body_stmt.value, ast.Call):
+                elt_node = body_stmt.value.args[0] if body_stmt.value.args else None
         # Case B: if cond: target.add(elt_expr)
         elif isinstance(body_stmt, ast.If) and not body_stmt.orelse and len(body_stmt.body) == 1:
             if_stmt = body_stmt.body[0]
             if self._is_add_call(if_stmt, target_var, "add"):
                 cond_node = body_stmt.test
-                elt_node = if_stmt.value.args[0] if if_stmt.value.args else None
+                if isinstance(if_stmt, ast.Expr) and isinstance(if_stmt.value, ast.Call):
+                    elt_node = if_stmt.value.args[0] if if_stmt.value.args else None
         else:
             return None
 
@@ -532,6 +564,7 @@ class CodeAnalyzer:
                 "iterable_node": iterable,
                 "key_var": key_var,
                 "val_var": val_var,
+                "value_node": body_stmt.value,
                 "following_stmts": following_stmts,
                 "enclosing_scope_node": enclosing_scope,
                 "is_async": is_async,

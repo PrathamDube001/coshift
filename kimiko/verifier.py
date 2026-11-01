@@ -1,408 +1,275 @@
-"""Verification module.
+"""Static verification for Kimiko transformation candidates.
 
-This module proves equivalence between original and transformed code via
-static AST analysis, bytecode compilation, and dynamic sandbox execution.
+M0 deliberately performs no execution of analyzed source. Verification uses
+AST structure, rule-specific preconditions, and bytecode compilation only.
+Compilation is a syntax/bytecode check; it does not run the program.
+
+The verifier never trusts caller-supplied safety booleans or proposal hazard
+lists.  It re-derives the candidate and its hazards from the exact original
+source and issues an immutable, source-bound evidence object only after the
+rule-specific structure has been checked.
 """
 
+from __future__ import annotations
+
 import ast
-import copy
+import hashlib
 import textwrap
+from dataclasses import dataclass
 from typing import Any
 
-from kimiko.models import OptimizationProposal, RuleID
+from kimiko.analyzer import CodeAnalyzer
+from kimiko.models import (
+    CandidatePattern,
+    OptimizationProposal,
+    RuleID,
+    VerificationEvidence,
+    VerificationMode,
+)
+from kimiko.policy import RulePolicy
+from kimiko.rules import get_rule_spec
+from kimiko.safety import SafetyAnalyzer
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    """Outcome of static verification, including sealed evidence on success."""
+
+    verified: bool
+    notes: str
+    evidence: VerificationEvidence | None = None
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class EquivalenceVerifier:
-    """Verifies semantic equivalence of optimization proposals."""
+    """Verifies transformation proposals using static evidence only."""
+
+    supports_dynamic_verification = False
+
+    def __init__(self, policy: RulePolicy | None = None) -> None:
+        self.policy = policy if policy is not None else RulePolicy.default()
+        self.safety_analyzer = SafetyAnalyzer()
 
     @staticmethod
     def _normalize_code_for_parsing(code: str) -> str:
-        """Normalize code for parsing by ensuring consistent indentation.
-        
-        This handles cases where the code might have inconsistent indentation
-        that would cause ast.parse to fail with IndentationError.
-        """
+        """Normalize snippet indentation before parsing."""
         return textwrap.dedent(code).strip()
 
     @staticmethod
     def _wrap_for_compilation(code: str) -> str:
-        """Wrap code in async function if it contains async constructs.
-        
-        This allows compilation of code snippets that contain async for/await
-        outside of an async function context.
-        """
+        """Wrap async snippets so they can be compiled for a syntax check."""
         if "async for" in code or "await " in code:
-            # Wrap in async function for compilation
             indented = textwrap.indent(code, "    ")
             return f"async def _kimiko_async_wrapper():\n{indented}"
         return code
 
-    def verify_proposal(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify a safe optimization proposal.
+    def verify_candidate(
+        self,
+        candidate: CandidatePattern,
+        source_code: str,
+        transformed_code: str,
+        *,
+        verification_mode: VerificationMode = VerificationMode.STATIC,
+    ) -> VerificationResult:
+        """Verify a candidate against exact source and transformed snippet.
 
-        Returns:
-            Tuple of (verified: bool, verification_notes: str)
+        The candidate passed by the caller is only a location claim.  The
+        verifier re-analyzes ``source_code`` and uses the source-derived
+        candidate and metadata for every subsequent check.
         """
-        # Guard 0: Safety pre-check
-        if not proposal.is_safe:
-            return False, "Cannot verify unsafe proposal"
+        if not isinstance(candidate, CandidatePattern):
+            return VerificationResult(False, "Not a candidate pattern")
+        if not isinstance(source_code, str) or not isinstance(transformed_code, str):
+            return VerificationResult(False, "Source and transformed code must be strings")
 
-# Normalize code for parsing
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
+        if candidate.source_code and candidate.source_code != source_code:
+            return VerificationResult(False, "Candidate source does not match supplied source")
+        if candidate.source_digest and candidate.source_digest != _digest(source_code):
+            return VerificationResult(
+                False, "Candidate source digest does not match supplied source"
+            )
 
-        # Wrap for compilation if async constructs present
-        original_code_wrapped = self._wrap_for_compilation(original_code)
-        transformed_code_wrapped = self._wrap_for_compilation(transformed_code)
+        decision = self.policy.evaluate_verification(
+            candidate.rule_id, verification_mode
+        )
+        if not decision.allowed:
+            return VerificationResult(False, decision.reason)
 
-        # Tier 1: Static AST, Symbol & Bytecode Compilation Check
+        spec = get_rule_spec(candidate.rule_id)
+        if spec is None or spec.rule_id is not candidate.rule_id:
+            return VerificationResult(False, f"Unknown rule: {candidate.rule_id!r}")
+
+        try:
+            fresh_candidate = self._find_candidate_for_claim(source_code, candidate)
+        except Exception as exc:  # noqa: BLE001 - untrusted input fails closed
+            return VerificationResult(
+                False, f"Source-derived candidate lookup failed closed: {exc}"
+            )
+        if fresh_candidate is None:
+            return VerificationResult(
+                False,
+                "Candidate does not belong to the supplied original source",
+            )
+
+        hazards = self.safety_analyzer.check_candidate(fresh_candidate)
+        if hazards:
+            descriptions = "; ".join(
+                f"{hazard.hazard_type}: {hazard.description}"
+                for hazard in hazards
+            )
+            return VerificationResult(
+                False,
+                f"Source-derived safety analysis rejected candidate: {descriptions}",
+            )
+
+        original_code = self._normalize_code_for_parsing(fresh_candidate.original_code)
+        transformed_code = self._normalize_code_for_parsing(transformed_code)
+        if not original_code:
+            return VerificationResult(False, "Original candidate source is empty")
+
         try:
             orig_ast = ast.parse(original_code)
             trans_ast = ast.parse(transformed_code)
-        except SyntaxError as e:
-            return False, f"Syntax check failed: {e}"
+        except Exception as exc:  # noqa: BLE001 - untrusted input fails closed
+            return VerificationResult(False, f"Syntax check failed closed: {exc}")
+
+        # Compilation checks syntax and bytecode validity only. It does not
+        # execute the analyzed program.
+        try:
+            compile(self._wrap_for_compilation(original_code), "<kimiko>", "exec")
+            compile(self._wrap_for_compilation(transformed_code), "<kimiko>", "exec")
+        except Exception as exc:  # noqa: BLE001 - untrusted input fails closed
+            return VerificationResult(False, f"Compilation or syntax check failed closed: {exc}")
 
         try:
-            compile(original_code_wrapped, "<kimiko>", "exec")
-            compile(transformed_code_wrapped, "<kimiko>", "exec")
-        except (SyntaxError, TypeError, ValueError) as e:
-            return False, f"Compilation or syntax check failed: {e}"
-
-        # Rule-specific structural proofs
-        if proposal.rule_id == RuleID.LOOP_TO_COMP:
-            verified, notes = self._verify_loop_to_comp_structure(orig_ast, trans_ast, proposal)
-        elif proposal.rule_id == RuleID.DICT_GET:
-            verified, notes = self._verify_dict_get_structure(orig_ast, trans_ast, proposal)
-        elif proposal.rule_id == RuleID.LIST_TO_SET_IN:
-            verified, notes = self._verify_list_to_set_in_structure(orig_ast, trans_ast, proposal)
-        elif proposal.rule_id == RuleID.SET_COMP:
-            verified, notes = self._verify_set_comp_structure(orig_ast, trans_ast, proposal)
-        elif proposal.rule_id == RuleID.DICT_COMP:
-            verified, notes = self._verify_dict_comp_structure(orig_ast, trans_ast, proposal)
-        elif proposal.rule_id == RuleID.ANY_ALL_LOOP:
-            verified, notes = self._verify_any_all_loop_structure(orig_ast, trans_ast, proposal)
-        elif proposal.rule_id == RuleID.IDENTITY_COMPARE:
-            verified, notes = self._verify_identity_compare_structure(orig_ast, trans_ast, proposal)
-        else:
-            return False, f"Unknown rule: {proposal.rule_id}"
+            verified, notes = self._verify_structure(
+                fresh_candidate, orig_ast, trans_ast, transformed_code
+            )
+        except Exception as exc:  # noqa: BLE001 - untrusted input fails closed
+            return VerificationResult(False, f"Static verification failed closed: {exc}")
 
         if not verified:
-            return False, notes
+            return VerificationResult(False, notes)
 
-        # Tier 2: Dynamic Sandbox Equivalence Check
-        if proposal.rule_id == RuleID.LOOP_TO_COMP:
-            verified, notes = self._verify_loop_to_comp_sandbox(proposal)
-        elif proposal.rule_id == RuleID.DICT_GET:
-            verified, notes = self._verify_dict_get_sandbox(proposal)
-        elif proposal.rule_id == RuleID.LIST_TO_SET_IN:
-            verified, notes = self._verify_list_to_set_in_sandbox(proposal)
-        elif proposal.rule_id == RuleID.SET_COMP:
-            verified, notes = self._verify_set_comp_sandbox(proposal)
-        elif proposal.rule_id == RuleID.DICT_COMP:
-            verified, notes = self._verify_dict_comp_sandbox(proposal)
-        elif proposal.rule_id == RuleID.ANY_ALL_LOOP:
-            verified, notes = self._verify_any_all_loop_sandbox(proposal)
-        elif proposal.rule_id == RuleID.IDENTITY_COMPARE:
-            verified, notes = self._verify_identity_compare_sandbox(proposal)
+        evidence = VerificationEvidence._issue(
+            rule_id=fresh_candidate.rule_id,
+            original_source=source_code,
+            # This is finalized to the complete transformed file after
+            # splicing.  The temporary binding is the verified snippet and is
+            # not valid for application until finalize_evidence is called.
+            transformed_source=transformed_code,
+            lineno=fresh_candidate.lineno,
+            end_lineno=fresh_candidate.end_lineno,
+            original_code=fresh_candidate.original_code,
+            transformed_code=transformed_code,
+            target_variable=fresh_candidate.target_variable,
+            hazards=(),
+            policy_status=decision.status,
+            policy_reason="",
+            verification_mode=verification_mode,
+            notes=(
+                f"Verified: static {fresh_candidate.rule_id.value} checks passed; "
+                "runtime behavior was not executed or exhaustively proven"
+            ),
+        )
+        return VerificationResult(True, evidence.notes, evidence)
 
-        if not verified:
-            return False, notes
-
-        return True, "Verified: static AST/bytecode invariants and equivalence checks passed"
-
-    def _verify_loop_to_comp_structure(
-        self, orig_ast: ast.AST, trans_ast: ast.AST, proposal: OptimizationProposal
+    def verify_proposal(
+        self,
+        proposal: OptimizationProposal,
+        *,
+        source_code: str | None = None,
+        candidate: CandidatePattern | None = None,
+        verification_mode: VerificationMode = VerificationMode.STATIC,
     ) -> tuple[bool, str]:
-        """Verify LOOP_TO_COMP structural equivalence."""
-        # Transformed should be a single Assign with ListComp value
-        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
-            return False, "Transformed code must be a single statement"
+        """Verify a proposal using static evidence.
 
-        assign = trans_ast.body[0]
-        if not isinstance(assign, ast.Assign):
-            return False, "Transformed code must be an assignment"
+        ``proposal.is_safe``, ``proposal.hazards`` and ``proposal.verified`` are
+        deliberately ignored.  Callers must provide the original complete
+        source, and either a candidate claim or enough proposal fields for the
+        verifier to re-derive the candidate.  This compatibility method does
+        not attach evidence; application must use ``verify_candidate``.
+        """
+        if not isinstance(proposal, OptimizationProposal):
+            return False, "Not an optimization proposal"
+        if verification_mode is VerificationMode.DYNAMIC:
+            return False, (
+                "Dynamic verification is unavailable in M0: no secure isolated "
+                "execution environment is implemented"
+            )
+        if verification_mode is not VerificationMode.STATIC:
+            return False, f"Unknown verification mode: {verification_mode!r}"
+        if proposal.verification_mode is VerificationMode.DYNAMIC:
+            return False, (
+                "Dynamic verification is unavailable in M0: no secure isolated "
+                "execution environment is implemented"
+            )
+        if proposal.verification_mode is not VerificationMode.STATIC:
+            return False, f"Unknown verification mode: {proposal.verification_mode!r}"
 
-        if not isinstance(assign.value, ast.ListComp):
-            return False, "Transformed value must be a list comprehension"
+        if source_code is None and candidate is not None:
+            source_code = candidate.source_code
 
-        # Check target variable matches original
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
-            return False, "Transformed assignment must have single name target"
+        if not isinstance(source_code, str):
+            return False, (
+                "Verification requires the exact original source; proposal "
+                "safety flags are not evidence"
+            )
 
-        target_name = assign.targets[0].id
-        if target_name != proposal.target_variable:
-            return False, f"Target variable mismatch: expected {proposal.target_variable}, got {target_name}"
-
-        # Check all loaded names in comprehension existed in original
-        orig_loads = {n.id for n in ast.walk(orig_ast) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-        trans_loads = {n.id for n in ast.walk(assign.value) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-
-        # The loop variable is new (scoped locally), so exclude it
-        loop_vars = {n.target.id for n in assign.value.generators if isinstance(n.target, ast.Name)}
-        extra_loads = trans_loads - orig_loads - loop_vars
-
-        if extra_loads:
-            return False, f"Comprehension loads variables not in original: {extra_loads}"
-
-        return True, "LOOP_TO_COMP structure verified"
-
-    def _verify_dict_get_structure(
-        self, orig_ast: ast.AST, trans_ast: ast.AST, proposal: OptimizationProposal
-    ) -> tuple[bool, str]:
-        """Verify DICT_GET structural equivalence."""
-        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
-            return False, "Transformed code must be a single statement"
-
-        assign = trans_ast.body[0]
-        if not isinstance(assign, ast.Assign):
-            return False, "Transformed code must be an assignment"
-
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
-            return False, "Transformed assignment must have single name target"
-
-        target_name = assign.targets[0].id
-        if target_name != proposal.target_variable:
-            return False, f"Target variable mismatch: expected {proposal.target_variable}, got {target_name}"
-
-        # Check it's a .get() call
-        if not isinstance(assign.value, ast.Call):
-            return False, "Transformed value must be a call"
-
-        call = assign.value
-        if not (isinstance(call.func, ast.Attribute) and call.func.attr == "get"):
-            return False, "Transformed value must be a .get() call"
-
-        if len(call.args) != 2:
-            return False, ".get() must have exactly 2 arguments (key, default)"
-
-        # Verify key and default match original
-        metadata = proposal.metadata
-        orig_key_node = metadata.get("key_node")
-        orig_default_node = metadata.get("default_node")
-
-        # Check key argument matches original key
-        trans_key_arg = call.args[0]
-        if not self._nodes_equivalent(orig_key_node, trans_key_arg):
-            return False, f"Key argument mismatch: expected {ast.unparse(orig_key_node)}, got {ast.unparse(trans_key_arg)}"
-
-        # Check default argument matches original default
-        trans_default_arg = call.args[1]
-        if not self._nodes_equivalent(orig_default_node, trans_default_arg):
-            return False, f"Default argument mismatch: expected {ast.unparse(orig_default_node)}, got {ast.unparse(trans_default_arg)}"
-
-        return True, "DICT_GET structure verified"
-
-    def _verify_list_to_set_in_structure(
-        self, orig_ast: ast.AST, trans_ast: ast.AST, proposal: OptimizationProposal
-    ) -> tuple[bool, str]:
-        """Verify LIST_TO_SET_IN structural equivalence."""
-        if not (isinstance(orig_ast, ast.Module) and len(orig_ast.body) == 1):
-            return False, "Original code must be a single expression"
-        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
-            return False, "Transformed code must be a single expression"
-
-        orig_expr = orig_ast.body[0]
-        trans_expr = trans_ast.body[0]
-
-        if not isinstance(orig_expr, ast.Expr) or not isinstance(trans_expr, ast.Expr):
-            return False, "Both must be expression statements"
-
-        orig_compare = orig_expr.value
-        trans_compare = trans_expr.value
-
-        if not isinstance(orig_compare, ast.Compare) or not isinstance(trans_compare, ast.Compare):
-            return False, "Both must be comparisons"
-
-        # Check left operand is identical
-        if not ast.unparse(orig_compare.left) == ast.unparse(trans_compare.left):
-            return False, "Left operand must be identical"
-
-        # Check operators are identical
-        if not all(type(o) == type(t) for o, t in zip(orig_compare.ops, trans_compare.ops)):
-            return False, "Operators must be identical"
-
-        # Check list vs set equivalence via literal_eval
-        orig_comp = orig_compare.comparators[0]
-        trans_comp = trans_compare.comparators[0]
-
-        if not isinstance(orig_comp, ast.List) or not isinstance(trans_comp, ast.Set):
-            return False, "Original must be list, transformed must be set"
-
-        try:
-            orig_values = ast.literal_eval(orig_comp)
-            trans_values = ast.literal_eval(trans_comp)
-        except (ValueError, SyntaxError) as e:
-            return False, f"Failed to evaluate literals: {e}"
-
-        if set(orig_values) != trans_values:
-            return False, f"Set contents don't match list: {orig_values} vs {trans_values}"
-
-        return True, "LIST_TO_SET_IN structure verified"
-
-    def _verify_loop_to_comp_sandbox(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify LOOP_TO_COMP via sandbox execution (best-effort)."""
-        # This is best-effort; if external variables are needed, pass if static check succeeded
-        test_iterables = [
-            [],
-            [1, 2, 3],
-            [-1, 0, 1],
-            ["a", "b", "c"],
-        ]
-
-        # Normalize code for sandbox execution
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
-
-        # Extract the comprehension from transformed code
-        try:
-            trans_ast = ast.parse(transformed_code)
-            assign = trans_ast.body[0]
-            list_comp = assign.value
-        except (SyntaxError, IndexError, AttributeError):
-            return True, "LOOP_TO_COMP static verification passed (sandbox skipped)"
-
-        # Try to find a safe test context
-        for test_iter in test_iterables:
+        if candidate is None:
             try:
-                # Create a namespace with the iterable
-                namespace = {"items": test_iter, "result": []}
-
-                # Execute transformed code
-                exec(transformed_code, namespace)
-
-                # Execute original code
-                orig_namespace = copy.deepcopy(namespace)
-                exec(original_code, orig_namespace)
-
-                # Compare results (ignore leaked loop variable)
-                if namespace.get("result") != orig_namespace.get("result"):
-                    return False, f"Sandbox results differ for {test_iter}"
-            except Exception:
-                # If sandbox fails (e.g., external variables), fall back to static verification
-                return True, "LOOP_TO_COMP static verification passed (sandbox skipped - external refs)"
-
-        return True, "LOOP_TO_COMP sandbox equivalence verified"
-
-    def _verify_dict_get_sandbox(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify DICT_GET via sandbox execution."""
-        # Normalize code for sandbox execution
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
-
-        # Extract variable names from metadata
-        metadata = proposal.metadata
-        dict_node = metadata.get("dict_node")
-        key_node = metadata.get("key_node")
-        default_node = metadata.get("default_node")
-
-        # Get variable names
-        dict_var = dict_node.id if isinstance(dict_node, ast.Name) else "d"
-        key_var = key_node.id if isinstance(key_node, ast.Name) else None
-        key_value = key_node.value if isinstance(key_node, ast.Constant) else None
-
-        # If key is a complex expression (not Name or Constant), skip sandbox
-        if key_var is None and key_value is None:
-            return True, "DICT_GET static verification passed (sandbox skipped - complex key)"
-
-        # Extract default value for testing
-        default_value = None
-        if isinstance(default_node, ast.Constant):
-            default_value = default_node.value
+                candidate = self._find_candidate_for_proposal(source_code, proposal)
+            except Exception as exc:  # noqa: BLE001 - untrusted input fails closed
+                return False, f"Candidate lookup failed closed: {exc}"
+            if candidate is None:
+                return False, "Proposal candidate does not belong to original source"
         else:
-            # If default is complex, use a simple default for testing
-            default_value = 0
+            if not self._proposal_matches_candidate(proposal, candidate):
+                return False, "Proposal does not correspond to the supplied candidate"
 
-        # Build test cases using the actual variable names and key values
-        if key_var is not None:
-            # Key is a variable - test with variable
-            test_cases = [
-                {key_var: "a", dict_var: {"a": 1, "b": 2}, "default": default_value},
-                {key_var: "c", dict_var: {"a": 1, "b": 2}, "default": default_value},
-                {key_var: 1, dict_var: {1: "x", 2: "y"}, "default": default_value},
-            ]
-        else:
-            # Key is a constant - test with that constant value
-            test_cases = [
-                {dict_var: {key_value: 1, "b": 2}, "default": default_value},  # key present
-                {dict_var: {"a": 1, "b": 2}, "default": default_value},  # key missing
-                {dict_var: {key_value: "x"} if key_value is not None else {1: "x", 2: "y"}, "default": default_value},
-            ]
+        result = self.verify_candidate(
+            candidate,
+            source_code,
+            proposal.transformed_code,
+            verification_mode=verification_mode,
+        )
+        return result.verified, result.notes
 
-        for ctx in test_cases:
-            try:
-                # Execute original
-                orig_ns = copy.deepcopy(ctx)
-                exec(original_code, orig_ns)
+    def finalize_evidence(
+        self,
+        evidence: VerificationEvidence,
+        candidate: CandidatePattern,
+        original_source: str,
+        transformed_source: str,
+    ) -> VerificationEvidence:
+        """Bind already-issued evidence to final complete source output.
 
-                # Execute transformed
-                trans_ns = copy.deepcopy(ctx)
-                exec(transformed_code, trans_ns)
-
-                # Compare target variable
-                target = proposal.target_variable
-                if orig_ns.get(target) != trans_ns.get(target):
-                    return False, f"DICT_GET results differ for {ctx}: {orig_ns.get(target)} != {trans_ns.get(target)}"
-
-                # Also check types match
-                if type(orig_ns.get(target)) != type(trans_ns.get(target)):
-                    return False, f"DICT_GET types differ for {ctx}"
-            except Exception as e:
-                return False, f"DICT_GET sandbox error: {e}"
-
-        return True, "DICT_GET sandbox equivalence verified"
-
-    def _verify_list_to_set_in_sandbox(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify LIST_TO_SET_IN via sandbox execution."""
-        # Normalize code for sandbox execution
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
-
-        # Extract list elements and left operand from original
+        This is an internal transformer boundary.  It cannot create evidence
+        from caller assertions; it only rebinds sealed evidence after checking
+        the original digest and candidate identity.
+        """
+        if not isinstance(evidence, VerificationEvidence):
+            raise TypeError("finalize_evidence requires sealed VerificationEvidence")
+        if not isinstance(candidate, CandidatePattern):
+            raise TypeError("finalize_evidence requires a CandidatePattern")
+        if evidence.rule_id is not candidate.rule_id:
+            raise ValueError("Evidence rule does not match candidate")
+        if evidence.lineno != candidate.lineno:
+            raise ValueError("Evidence location does not match candidate")
+        if evidence.end_lineno != candidate.end_lineno:
+            raise ValueError("Evidence end location does not match candidate")
+        if evidence.original_code != candidate.original_code:
+            raise ValueError("Evidence original code does not match candidate")
+        if evidence.original_source_digest != _digest(original_source):
+            raise ValueError("Evidence original source digest does not match")
         try:
-            orig_ast = ast.parse(original_code)
-            orig_expr = orig_ast.body[0].value
-            orig_comp = orig_expr.comparators[0]
-            list_elements = ast.literal_eval(orig_comp)
-            # Get the left operand variable name
-            if isinstance(orig_expr.left, ast.Name):
-                left_var = orig_expr.left.id
-            else:
-                # If left is not a simple name, skip sandbox
-                return True, "LIST_TO_SET_IN static verification passed (sandbox skipped - complex left operand)"
-        except (SyntaxError, IndexError, AttributeError, ValueError) as e:
-            return False, f"Failed to extract list elements: {e}"
-
-        # Test values: all elements in list, plus sentinel values not in list
-        test_values = list(list_elements) + [
-            object(),  # unique object
-            None,
-            -999999,
-            "__kimiko_missing__",
-        ]
-
-        for test_val in test_values:
-            try:
-                # Create namespaces with the correct variable name
-                orig_ns = {left_var: test_val}
-                trans_ns = {left_var: test_val}
-
-                # Execute both
-                exec(original_code, orig_ns)
-                exec(transformed_code, trans_ns)
-
-                # Compare boolean results
-                if orig_ns != trans_ns:
-                    # The namespaces might have extra vars, check the expression result
-                    # Since we're executing expressions, the result isn't stored
-                    # Instead, wrap in a boolean context
-                    orig_result = eval(original_code, {left_var: test_val})
-                    trans_result = eval(transformed_code, {left_var: test_val})
-                    if orig_result != trans_result:
-                        return False, f"LIST_TO_SET_IN results differ for {left_var}={test_val}: {orig_result} != {trans_result}"
-            except Exception as e:
-                return False, f"LIST_TO_SET_IN sandbox error for {test_val}: {e}"
-
-        return True, "LIST_TO_SET_IN sandbox equivalence verified"
+            ast.parse(transformed_source)
+        except SyntaxError as exc:
+            raise ValueError(f"Final transformed source is not valid Python: {exc}") from exc
+        return evidence._with_transformed_source(transformed_source)
 
     def verify_snippet_equivalence(
         self,
@@ -411,178 +278,201 @@ class EquivalenceVerifier:
         contexts: list[dict[str, Any]],
         target_vars: list[str] | None = None,
     ) -> tuple[bool, str]:
-        """Execute both snippets in isolated namespaces and compare results."""
-        for ctx in contexts:
-            orig_ns = copy.deepcopy(ctx)
-            trans_ns = copy.deepcopy(ctx)
+        """Reject dynamic snippet equivalence requests in M0.
 
-            orig_exc = None
-            trans_exc = None
+        This method is retained as a compatibility boundary. The old
+        implementation executed both snippets. M0 has no secure isolation
+        environment, so the request is rejected rather than approximated with
+        an unsafe execution path.
+        """
+        del original_code, transformed_code, contexts, target_vars
+        return (
+            False,
+            "Dynamic verification is unavailable in M0: no secure isolated "
+            "execution environment is implemented",
+        )
 
-            # Execute original
-            try:
-                exec(original_code, orig_ns)
-            except Exception as e:
-                orig_exc = type(e)
+    def _find_candidate_for_claim(
+        self, source_code: str, claim: CandidatePattern
+    ) -> CandidatePattern | None:
+        """Re-analyze source and return the candidate matching the claim."""
+        candidates = CodeAnalyzer(source_code).find_candidates()
+        for candidate in candidates:
+            if (
+                candidate.rule_id is claim.rule_id
+                and candidate.lineno == claim.lineno
+                and candidate.end_lineno == claim.end_lineno
+                and candidate.original_code == claim.original_code
+                and candidate.target_variable == claim.target_variable
+            ):
+                return candidate
+        return None
 
-            # Execute transformed
-            try:
-                exec(transformed_code, trans_ns)
-            except Exception as e:
-                trans_exc = type(e)
+    def _find_candidate_for_proposal(
+        self, source_code: str, proposal: OptimizationProposal
+    ) -> CandidatePattern | None:
+        candidates = CodeAnalyzer(source_code).find_candidates()
+        for candidate in candidates:
+            if (
+                candidate.rule_id is proposal.rule_id
+                and candidate.lineno == proposal.lineno
+                and candidate.original_code == proposal.original_code
+                and candidate.target_variable == proposal.target_variable
+            ):
+                return candidate
+        return None
 
-            # Compare exceptions
-            if orig_exc != trans_exc:
-                return False, f"Exception mismatch: original={orig_exc}, transformed={trans_exc}"
+    def _proposal_matches_candidate(
+        self, proposal: OptimizationProposal, candidate: CandidatePattern
+    ) -> bool:
+        return (
+            proposal.rule_id is candidate.rule_id
+            and proposal.lineno == candidate.lineno
+            and proposal.original_code == candidate.original_code
+            and proposal.target_variable == candidate.target_variable
+        )
 
-            # Compare target variables
-            if target_vars is not None:
-                for var in target_vars:
-                    if orig_ns.get(var) != trans_ns.get(var):
-                        return False, f"Variable '{var}' differs: {orig_ns.get(var)} != {trans_ns.get(var)}"
-            else:
-                # Compare all user-defined variables (excluding built-ins)
-                orig_keys = {k for k in orig_ns if not k.startswith("__")}
-                trans_keys = {k for k in trans_ns if not k.startswith("__")}
-                all_keys = orig_keys | trans_keys
-
-                for key in all_keys:
-                    if orig_ns.get(key) != trans_ns.get(key):
-                        return False, f"Variable '{key}' differs: {orig_ns.get(key)} != {trans_ns.get(key)}"
-
-        return True, "Snippet equivalence verified"
-
-    def _verify_set_comp_structure(
-        self, orig_ast: ast.AST, trans_ast: ast.AST, proposal: OptimizationProposal
+    def _verify_structure(
+        self,
+        candidate: CandidatePattern,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        transformed_code: str,
     ) -> tuple[bool, str]:
-        """Verify SET_COMP structural equivalence."""
+        del transformed_code
+        if candidate.rule_id is RuleID.LOOP_TO_COMP:
+            return self._verify_loop_to_comp_structure(orig_ast, trans_ast, candidate)
+        if candidate.rule_id is RuleID.DICT_GET:
+            return self._verify_dict_get_structure(orig_ast, trans_ast, candidate)
+        if candidate.rule_id is RuleID.LIST_TO_SET_IN:
+            return self._verify_list_to_set_in_structure(orig_ast, trans_ast, candidate)
+        if candidate.rule_id is RuleID.SET_COMP:
+            return self._verify_set_comp_structure(orig_ast, trans_ast, candidate)
+        if candidate.rule_id is RuleID.DICT_COMP:
+            return self._verify_dict_comp_structure(orig_ast, trans_ast, candidate)
+        if candidate.rule_id is RuleID.ANY_ALL_LOOP:
+            return self._verify_any_all_loop_structure(orig_ast, trans_ast, candidate)
+        if candidate.rule_id is RuleID.IDENTITY_COMPARE:
+            return self._verify_identity_compare_structure(orig_ast, trans_ast, candidate)
+        return False, f"Unknown rule: {candidate.rule_id!r}"
+
+    def _verify_loop_to_comp_structure(
+        self,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        candidate: CandidatePattern,
+    ) -> tuple[bool, str]:
+        """Verify LOOP_TO_COMP structural preconditions and output shape."""
         if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
             return False, "Transformed code must be a single statement"
 
         assign = trans_ast.body[0]
-        if not isinstance(assign, ast.Assign):
-            return False, "Transformed code must be an assignment"
+        if not isinstance(assign, ast.Assign) or len(assign.targets) != 1:
+            return False, "Transformed code must be a single assignment"
 
-        if not isinstance(assign.value, ast.SetComp):
-            return False, "Transformed value must be a set comprehension"
+        target = assign.targets[0]
+        if not isinstance(target, ast.Name):
+            return False, "Transformed assignment must have a name target"
+        if target.id != candidate.target_variable:
+            return False, (
+                f"Target variable mismatch: expected {candidate.target_variable}, "
+                f"got {target.id}"
+            )
 
-        # Check target variable matches original
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
-            return False, "Transformed assignment must have single name target"
+        if not isinstance(assign.value, ast.ListComp):
+            return False, "Transformed value must be a list comprehension"
+        if len(assign.value.generators) != 1:
+            return False, "List comprehension must have exactly one generator"
 
-        target_name = assign.targets[0].id
-        if target_name != proposal.target_variable:
-            return False, f"Target variable mismatch: expected {proposal.target_variable}, got {target_name}"
+        generator = assign.value.generators[0]
+        metadata = candidate.metadata
+        loop_var = metadata.get("loop_var")
+        iterable_node = metadata.get("iterable_node")
+        elt_node = metadata.get("elt_node")
+        cond_node = metadata.get("cond_node")
 
-        # Check all loaded names in comprehension existed in original
-        orig_loads = {n.id for n in ast.walk(orig_ast) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-        trans_loads = {n.id for n in ast.walk(assign.value) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        if not isinstance(loop_var, str) or not isinstance(iterable_node, ast.AST):
+            return False, "Missing loop metadata"
+        if not isinstance(elt_node, ast.AST):
+            return False, "Missing element metadata"
+        if not (isinstance(generator.target, ast.Name) and generator.target.id == loop_var):
+            return False, "Loop variable mismatch"
+        if not self._nodes_equivalent(generator.iter, iterable_node):
+            return False, "Iterable expression mismatch"
+        if not self._nodes_equivalent(assign.value.elt, elt_node):
+            return False, "Element expression mismatch"
 
-        # The loop variable is new (scoped locally), so exclude it
-        loop_vars = {n.target.id for n in assign.value.generators if isinstance(n.target, ast.Name)}
-        extra_loads = trans_loads - orig_loads - loop_vars
+        expected_ifs = 1 if cond_node is not None else 0
+        if len(generator.ifs) != expected_ifs:
+            return False, "Filter condition presence mismatch"
+        if cond_node is not None and not self._nodes_equivalent(
+            generator.ifs[0], cond_node
+        ):
+            return False, "Filter condition expression mismatch"
 
-        if extra_loads:
-            return False, f"Comprehension loads variables not in original: {extra_loads}"
+        expected_async = 1 if metadata.get("is_async", False) else 0
+        if generator.is_async != expected_async:
+            return False, "Async loop mode mismatch"
 
-        return True, "SET_COMP structure verified"
+        if not isinstance(orig_ast, ast.Module):
+            return False, "Original code must parse as a module"
+        return True, "LOOP_TO_COMP structure verified"
 
-    def _verify_dict_comp_structure(
-        self, orig_ast: ast.AST, trans_ast: ast.AST, proposal: OptimizationProposal
+    def _verify_dict_get_structure(
+        self,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        candidate: CandidatePattern,
     ) -> tuple[bool, str]:
-        """Verify DICT_COMP structural equivalence."""
+        """Verify DICT_GET structural preconditions and output shape."""
+        del orig_ast
         if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
             return False, "Transformed code must be a single statement"
 
         assign = trans_ast.body[0]
-        if not isinstance(assign, ast.Assign):
-            return False, "Transformed code must be an assignment"
+        if not isinstance(assign, ast.Assign) or len(assign.targets) != 1:
+            return False, "Transformed code must be a single assignment"
 
-        if not isinstance(assign.value, ast.DictComp):
-            return False, "Transformed value must be a dict comprehension"
-
-        # Check target variable matches original
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
-            return False, "Transformed assignment must have single name target"
-
-        target_name = assign.targets[0].id
-        if target_name != proposal.target_variable:
-            return False, f"Target variable mismatch: expected {proposal.target_variable}, got {target_name}"
-
-        # Check all loaded names in comprehension existed in original
-        orig_loads = {n.id for n in ast.walk(orig_ast) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-        trans_loads = {n.id for n in ast.walk(assign.value) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-
-        # The loop variables are new (scoped locally), so exclude them
-        loop_vars = set()
-        for gen in assign.value.generators:
-            if isinstance(gen.target, ast.Tuple):
-                for elt in gen.target.elts:
-                    if isinstance(elt, ast.Name):
-                        loop_vars.add(elt.id)
-            elif isinstance(gen.target, ast.Name):
-                loop_vars.add(gen.target.id)
-
-        extra_loads = trans_loads - orig_loads - loop_vars
-
-        if extra_loads:
-            return False, f"Comprehension loads variables not in original: {extra_loads}"
-
-        return True, "DICT_COMP structure verified"
-
-    def _verify_any_all_loop_structure(
-        self, orig_ast: ast.AST, trans_ast: ast.AST, proposal: OptimizationProposal
-    ) -> tuple[bool, str]:
-        """Verify ANY_ALL_LOOP structural equivalence."""
-        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
-            return False, "Transformed code must be a single statement"
-
-        assign = trans_ast.body[0]
-        if not isinstance(assign, ast.Assign):
-            return False, "Transformed code must be an assignment"
+        target = assign.targets[0]
+        if not isinstance(target, ast.Name):
+            return False, "Transformed assignment must have a name target"
+        if target.id != candidate.target_variable:
+            return False, (
+                f"Target variable mismatch: expected {candidate.target_variable}, "
+                f"got {target.id}"
+            )
 
         if not isinstance(assign.value, ast.Call):
-            return False, "Transformed code must be a call"
-
+            return False, "Transformed value must be a call"
         call = assign.value
-        if not isinstance(call.func, ast.Name):
-            return False, "Transformed value must be a call to any() or all()"
-        if call.func.id not in ("any", "all"):
-            return False, "Transformed value must be a call to any() or all()"
+        if not (isinstance(call.func, ast.Attribute) and call.func.attr == "get"):
+            return False, "Transformed value must be a .get() call"
+        if len(call.args) != 2 or call.keywords:
+            return False, ".get() must have exactly two positional arguments"
 
-        if len(call.args) != 1:
-            return False, "any()/all() must have exactly 1 argument"
+        metadata = candidate.metadata
+        dict_node = metadata.get("dict_node")
+        key_node = metadata.get("key_node")
+        default_node = metadata.get("default_node")
+        if not all(isinstance(node, ast.AST) for node in (dict_node, key_node, default_node)):
+            return False, "Missing dict.get metadata"
 
-        # Check the generator expression
-        gen = call.args[0]
-        if not isinstance(gen, ast.GeneratorExp):
-            return False, "any()/all() argument must be a generator expression"
+        if not self._nodes_equivalent(call.func.value, dict_node):
+            return False, "Dictionary expression mismatch"
+        if not self._nodes_equivalent(call.args[0], key_node):
+            return False, "Key argument mismatch"
+        if not self._nodes_equivalent(call.args[1], default_node):
+            return False, "Default argument mismatch"
 
-        # Check target variable matches original
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
-            return False, "Transformed assignment must have single name target"
+        return True, "DICT_GET structure verified"
 
-        target_name = assign.targets[0].id
-        if target_name != proposal.target_variable:
-            return False, f"Target variable mismatch: expected {proposal.target_variable}, got {target_name}"
-
-        # Check all loaded names in generator existed in original
-        orig_loads = {n.id for n in ast.walk(orig_ast) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-        trans_loads = {n.id for n in ast.walk(assign.value) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-
-        # The loop variable is new (scoped locally), so exclude it
-        loop_vars = {n.target.id for n in gen.generators if isinstance(n.target, ast.Name)}
-        extra_loads = trans_loads - orig_loads - loop_vars
-
-        if extra_loads:
-            return False, f"Generator loads variables not in original: {extra_loads}"
-
-        return True, "ANY_ALL_LOOP structure verified"
-
-    def _verify_identity_compare_structure(
-        self, orig_ast: ast.AST, trans_ast: ast.AST, proposal: OptimizationProposal
+    def _verify_list_to_set_in_structure(
+        self,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        candidate: CandidatePattern,
     ) -> tuple[bool, str]:
-        """Verify IDENTITY_COMPARE structural equivalence."""
+        """Verify LIST_TO_SET_IN structural equivalence and operator identity."""
         if not (isinstance(orig_ast, ast.Module) and len(orig_ast.body) == 1):
             return False, "Original code must be a single expression"
         if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
@@ -590,151 +480,303 @@ class EquivalenceVerifier:
 
         orig_expr = orig_ast.body[0]
         trans_expr = trans_ast.body[0]
-
         if not isinstance(orig_expr, ast.Expr) or not isinstance(trans_expr, ast.Expr):
             return False, "Both must be expression statements"
 
         orig_compare = orig_expr.value
         trans_compare = trans_expr.value
-
-        if not isinstance(orig_compare, ast.Compare) or not isinstance(trans_compare, ast.Compare):
+        if not isinstance(orig_compare, ast.Compare) or not isinstance(
+            trans_compare, ast.Compare
+        ):
             return False, "Both must be comparisons"
 
-        # Check left operand is identical
-        if not ast.unparse(orig_compare.left) == ast.unparse(trans_compare.left):
+        if ast.dump(orig_compare.left) != ast.dump(trans_compare.left):
             return False, "Left operand must be identical"
-
-        # Check operators match (Eq -> Is, NotEq -> IsNot)
         if len(orig_compare.ops) != 1 or len(trans_compare.ops) != 1:
             return False, "Both must have exactly one operator"
-
-        orig_op = orig_compare.ops[0]
-        trans_op = trans_compare.ops[0]
-
-        # Eq -> Is, NotEq -> IsNot
-        expected_trans_op = ast.Is if isinstance(orig_op, ast.Eq) else ast.IsNot
-        if not isinstance(trans_op, expected_trans_op):
-            return False, f"Operator must be {'Is' if isinstance(orig_op, ast.Eq) else 'IsNot'}"
-
-        # Check comparator is identical
+        if not isinstance(orig_compare.ops[0], (ast.In, ast.NotIn)):
+            return False, "Original comparison must be In or NotIn"
+        if type(orig_compare.ops[0]) is not type(trans_compare.ops[0]):
+            return False, "Operators must be identical"
         if len(orig_compare.comparators) != 1 or len(trans_compare.comparators) != 1:
             return False, "Both must have exactly one comparator"
 
         orig_comp = orig_compare.comparators[0]
         trans_comp = trans_compare.comparators[0]
+        if not isinstance(orig_comp, ast.List) or not isinstance(trans_comp, ast.Set):
+            return False, "Original must be a list, transformed must be a set"
 
-        if not ast.unparse(orig_comp) == ast.unparse(trans_comp):
+        try:
+            orig_values = ast.literal_eval(orig_comp)
+            trans_values = ast.literal_eval(trans_comp)
+            orig_set = set(orig_values)
+        except (TypeError, ValueError, SyntaxError) as exc:
+            return False, f"Failed to evaluate literals: {exc}"
+
+        if orig_set != trans_values:
+            return False, f"Set contents don't match list: {orig_values} vs {trans_values}"
+
+        metadata = candidate.metadata
+        if not isinstance(metadata.get("list_node"), ast.List):
+            return False, "Candidate is not backed by a list literal"
+        return True, "LIST_TO_SET_IN structure verified"
+
+    def _verify_set_comp_structure(
+        self,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        candidate: CandidatePattern,
+    ) -> tuple[bool, str]:
+        """Verify SET_COMP structural equivalence."""
+        del orig_ast
+        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
+            return False, "Transformed code must be a single statement"
+
+        assign = trans_ast.body[0]
+        if not isinstance(assign, ast.Assign):
+            return False, "Transformed code must be an assignment"
+        if not isinstance(assign.value, ast.SetComp):
+            return False, "Transformed value must be a set comprehension"
+        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+            return False, "Transformed assignment must have a single name target"
+        if assign.targets[0].id != candidate.target_variable:
+            return False, (
+                f"Target variable mismatch: expected {candidate.target_variable}, "
+                f"got {assign.targets[0].id}"
+            )
+
+        metadata = candidate.metadata
+        loop_var = metadata.get("loop_var")
+        iterable_node = metadata.get("iterable_node")
+        elt_node = metadata.get("elt_node")
+        cond_node = metadata.get("cond_node")
+        if not isinstance(loop_var, str) or not isinstance(iterable_node, ast.AST):
+            return False, "Missing set-comprehension loop metadata"
+        if not isinstance(elt_node, ast.AST):
+            return False, "Missing set-comprehension element metadata"
+        if cond_node is not None and not isinstance(cond_node, ast.AST):
+            return False, "Invalid set-comprehension condition metadata"
+
+        value = assign.value
+        if len(value.generators) != 1:
+            return False, "Set comprehension must have exactly one generator"
+        generator = value.generators[0]
+        if not (isinstance(generator.target, ast.Name) and generator.target.id == loop_var):
+            return False, "Set-comprehension loop variable mismatch"
+        if not self._nodes_equivalent(generator.iter, iterable_node):
+            return False, "Set-comprehension iterable expression mismatch"
+        if not self._nodes_equivalent(value.elt, elt_node):
+            return False, "Set-comprehension element expression mismatch"
+        expected_ifs = 1 if cond_node is not None else 0
+        if len(generator.ifs) != expected_ifs:
+            return False, "Set-comprehension filter condition presence mismatch"
+        if cond_node is not None and not self._nodes_equivalent(
+            generator.ifs[0], cond_node
+        ):
+            return False, "Set-comprehension filter condition expression mismatch"
+        expected_async = 1 if metadata.get("is_async", False) else 0
+        if generator.is_async != expected_async:
+            return False, "Set-comprehension async loop mode mismatch"
+
+        return True, "SET_COMP structure verified"
+
+    def _verify_dict_comp_structure(
+        self,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        candidate: CandidatePattern,
+    ) -> tuple[bool, str]:
+        """Verify DICT_COMP structural equivalence."""
+        del orig_ast
+        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
+            return False, "Transformed code must be a single statement"
+
+        assign = trans_ast.body[0]
+        if not isinstance(assign, ast.Assign):
+            return False, "Transformed code must be an assignment"
+        if not isinstance(assign.value, ast.DictComp):
+            return False, "Transformed value must be a dict comprehension"
+        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+            return False, "Transformed assignment must have a single name target"
+        if assign.targets[0].id != candidate.target_variable:
+            return False, (
+                f"Target variable mismatch: expected {candidate.target_variable}, "
+                f"got {assign.targets[0].id}"
+            )
+
+        metadata = candidate.metadata
+        key_var = metadata.get("key_var")
+        val_var = metadata.get("val_var")
+        iterable_node = metadata.get("iterable_node")
+        value_node = metadata.get("value_node")
+        if not (
+            isinstance(key_var, str)
+            and isinstance(val_var, str)
+            and isinstance(iterable_node, ast.AST)
+            and isinstance(value_node, ast.AST)
+        ):
+            return False, "Missing dict-comprehension metadata"
+
+        value = assign.value
+        if len(value.generators) != 1:
+            return False, "Dict comprehension must have exactly one generator"
+        generator = value.generators[0]
+        if not (
+            isinstance(generator.target, ast.Tuple)
+            and len(generator.target.elts) == 2
+            and all(isinstance(elt, ast.Name) for elt in generator.target.elts)
+        ):
+            return False, "Dict-comprehension loop target must be a key/value tuple"
+        target_names: list[str] = []
+        for element in generator.target.elts:
+            if not isinstance(element, ast.Name):
+                return False, "Dict-comprehension loop target must be a key/value tuple"
+            target_names.append(element.id)
+        if target_names != [key_var, val_var]:
+            return False, "Dict-comprehension loop variable mismatch"
+        if not self._nodes_equivalent(generator.iter, iterable_node):
+            return False, "Dict-comprehension iterable expression mismatch"
+        if not (isinstance(value.key, ast.Name) and value.key.id == key_var):
+            return False, "Dict-comprehension key expression mismatch"
+        if not self._nodes_equivalent(value.value, value_node):
+            return False, "Dict-comprehension value expression mismatch"
+        if generator.ifs:
+            return False, "Dict comprehension must not add a filter condition"
+        expected_async = 1 if metadata.get("is_async", False) else 0
+        if generator.is_async != expected_async:
+            return False, "Dict-comprehension async loop mode mismatch"
+
+        return True, "DICT_COMP structure verified"
+
+    def _verify_any_all_loop_structure(
+        self,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        candidate: CandidatePattern,
+    ) -> tuple[bool, str]:
+        """Verify ANY_ALL_LOOP structural equivalence."""
+        del orig_ast
+        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
+            return False, "Transformed code must be a single statement"
+
+        assign = trans_ast.body[0]
+        if not isinstance(assign, ast.Assign):
+            return False, "Transformed code must be an assignment"
+        if not isinstance(assign.value, ast.Call):
+            return False, "Transformed code must be a call"
+
+        call = assign.value
+        if not isinstance(call.func, ast.Name) or call.func.id not in ("any", "all"):
+            return False, "Transformed value must be a call to any() or all()"
+        if len(call.args) != 1 or call.keywords:
+            return False, "any()/all() must have exactly one positional argument"
+        if not isinstance(call.args[0], ast.GeneratorExp):
+            return False, "any()/all() argument must be a generator expression"
+        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+            return False, "Transformed assignment must have a single name target"
+        if assign.targets[0].id != candidate.target_variable:
+            return False, (
+                f"Target variable mismatch: expected {candidate.target_variable}, "
+                f"got {assign.targets[0].id}"
+            )
+
+        metadata = candidate.metadata
+        loop_var = metadata.get("loop_var")
+        iterable_node = metadata.get("iterable_node")
+        cond_node = metadata.get("cond_node")
+        if not (
+            isinstance(loop_var, str)
+            and isinstance(iterable_node, ast.AST)
+            and isinstance(cond_node, ast.AST)
+        ):
+            return False, "Missing any/all loop metadata"
+        expected_func = "any" if metadata.get("is_any") else "all"
+        if call.func.id != expected_func:
+            return False, "any()/all() function does not match accumulator semantics"
+
+        generator = call.args[0]
+        if len(generator.generators) != 1:
+            return False, "Generator expression must have exactly one generator"
+        inner = generator.generators[0]
+        if not (isinstance(inner.target, ast.Name) and inner.target.id == loop_var):
+            return False, "Generator loop variable mismatch"
+        if not self._nodes_equivalent(inner.iter, iterable_node):
+            return False, "Generator iterable expression mismatch"
+        if len(inner.ifs) != 1:
+            return False, "Generator must contain the original condition"
+        if not (
+            isinstance(generator.elt, ast.Constant) and generator.elt.value is True
+        ):
+            return False, "Generator element must be True"
+        if not self._nodes_equivalent(inner.ifs[0], cond_node):
+            return False, "Generator condition mismatch"
+
+        return True, "ANY_ALL_LOOP structure verified"
+
+    def _verify_identity_compare_structure(
+        self,
+        orig_ast: ast.AST,
+        trans_ast: ast.AST,
+        candidate: CandidatePattern,
+    ) -> tuple[bool, str]:
+        """Verify IDENTITY_COMPARE structural equivalence."""
+        del candidate
+        if not (isinstance(orig_ast, ast.Module) and len(orig_ast.body) == 1):
+            return False, "Original code must be a single expression"
+        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
+            return False, "Transformed code must be a single expression"
+
+        orig_expr = orig_ast.body[0]
+        trans_expr = trans_ast.body[0]
+        if not isinstance(orig_expr, ast.Expr) or not isinstance(trans_expr, ast.Expr):
+            return False, "Both must be expression statements"
+
+        orig_compare = orig_expr.value
+        trans_compare = trans_expr.value
+        if not isinstance(orig_compare, ast.Compare) or not isinstance(
+            trans_compare, ast.Compare
+        ):
+            return False, "Both must be comparisons"
+        if ast.dump(orig_compare.left) != ast.dump(trans_compare.left):
+            return False, "Left operand must be identical"
+        if len(orig_compare.ops) != 1 or len(trans_compare.ops) != 1:
+            return False, "Both must have exactly one operator"
+
+        orig_op = orig_compare.ops[0]
+        trans_op = trans_compare.ops[0]
+        if not isinstance(orig_op, (ast.Eq, ast.NotEq)):
+            return False, "Original comparison must be == or !="
+        expected_trans_op = ast.Is if isinstance(orig_op, ast.Eq) else ast.IsNot
+        if not isinstance(trans_op, expected_trans_op):
+            return False, (
+                "Operator must be Is"
+                if isinstance(orig_op, ast.Eq)
+                else "Operator must be IsNot"
+            )
+        if len(orig_compare.comparators) != 1 or len(trans_compare.comparators) != 1:
+            return False, "Both must have exactly one comparator"
+        if not isinstance(orig_compare.comparators[0], ast.Constant):
+            return False, "Comparator must be a literal constant"
+        if not (
+            orig_compare.comparators[0].value is None
+            or orig_compare.comparators[0].value is True
+            or orig_compare.comparators[0].value is False
+        ):
+            return False, "Comparator must be None, True, or False"
+        if ast.dump(orig_compare.comparators[0]) != ast.dump(
+            trans_compare.comparators[0]
+        ):
             return False, "Comparators must be identical"
 
         return True, "IDENTITY_COMPARE structure verified"
 
-    def _verify_set_comp_sandbox(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify SET_COMP via sandbox execution."""
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
-
-        test_iterables = [
-            [],
-            [1, 2, 3],
-            [-1, 0, 1],
-            ["a", "b", "c"],
-        ]
-
-        for test_iter in test_iterables:
-            try:
-                namespace = {"items": test_iter, "result": set()}
-                exec(transformed_code, namespace)
-                orig_namespace = copy.deepcopy(namespace)
-                exec(original_code, orig_namespace)
-
-                if namespace.get("result") != orig_namespace.get("result"):
-                    return False, f"SET_COMP sandbox results differ for {test_iter}"
-            except Exception:
-                return True, "SET_COMP static verification passed (sandbox skipped - external refs)"
-
-        return True, "SET_COMP sandbox equivalence verified"
-
-    def _verify_dict_comp_sandbox(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify DICT_COMP via sandbox execution."""
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
-
-        test_iterables = [
-            [],
-            [(1, "a"), (2, "b")],
-            [("a", 1), ("b", 2)],
-        ]
-
-        for test_iter in test_iterables:
-            try:
-                namespace = {"items": test_iter, "result": {}}
-                exec(transformed_code, namespace)
-                orig_namespace = copy.deepcopy(namespace)
-                exec(original_code, orig_namespace)
-
-                if namespace.get("result") != orig_namespace.get("result"):
-                    return False, f"DICT_COMP sandbox results differ for {test_iter}"
-            except Exception:
-                return True, "DICT_COMP static verification passed (sandbox skipped - external refs)"
-
-        return True, "DICT_COMP sandbox equivalence verified"
-
-    def _verify_any_all_loop_sandbox(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify ANY_ALL_LOOP via sandbox execution."""
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
-
-        test_iterables = [
-            [],
-            [1, 2, 3],
-            [True, False, True],
-        ]
-
-        for test_iter in test_iterables:
-            try:
-                namespace = {"items": test_iter, "result": False}
-                exec(transformed_code, namespace)
-                orig_namespace = copy.deepcopy(namespace)
-                exec(original_code, orig_namespace)
-
-                if namespace.get("result") != orig_namespace.get("result"):
-                    return False, f"ANY_ALL_LOOP sandbox results differ for {test_iter}"
-            except Exception:
-                return True, "ANY_ALL_LOOP static verification passed (sandbox skipped - external refs)"
-
-        return True, "ANY_ALL_LOOP sandbox equivalence verified"
-
-    def _verify_identity_compare_sandbox(self, proposal: OptimizationProposal) -> tuple[bool, str]:
-        """Verify IDENTITY_COMPARE via sandbox execution."""
-        original_code = self._normalize_code_for_parsing(proposal.original_code)
-        transformed_code = self._normalize_code_for_parsing(proposal.transformed_code)
-
-        test_values = [None, True, False, 0, 1, "", "test", object()]
-
-        for test_val in test_values:
-            try:
-                orig_ns = {"x": test_val}
-                trans_ns = {"x": test_val}
-
-                exec(original_code, orig_ns)
-                exec(transformed_code, trans_ns)
-
-                # The comparison result isn't stored, so we eval it
-                orig_result = eval(original_code, {"x": test_val})
-                trans_result = eval(transformed_code, {"x": test_val})
-
-                if orig_result != trans_result:
-                    return False, f"IDENTITY_COMPARE results differ for x={test_val}: {orig_result} != {trans_result}"
-            except Exception as e:
-                return False, f"IDENTITY_COMPARE sandbox error for {test_val}: {e}"
-
-        return True, "IDENTITY_COMPARE sandbox equivalence verified"
-
-    def _nodes_equivalent(self, node1: ast.AST, node2: ast.AST) -> bool:
-        """Check if two AST nodes are structurally equivalent."""
-        # Use ast.unparse to compare normalized source
+    def _nodes_equivalent(self, node1: ast.AST | None, node2: ast.AST | None) -> bool:
+        """Return True when two AST nodes are structurally equivalent."""
+        if not isinstance(node1, ast.AST) or not isinstance(node2, ast.AST):
+            return False
         try:
-            return ast.unparse(node1) == ast.unparse(node2)
-        except Exception:
-            # Fallback to structural comparison
-            return ast.dump(node1) == ast.dump(node2)
+            return ast.dump(node1, include_attributes=False) == ast.dump(
+                node2, include_attributes=False
+            )
+        except (TypeError, ValueError):
+            return False

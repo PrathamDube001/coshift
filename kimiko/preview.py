@@ -6,7 +6,13 @@ optimization proposals.
 
 import difflib
 import json
-from kimiko.models import AnalysisResult, OptimizationProposal, SafetyHazard
+
+from kimiko.models import (
+    AnalysisResult,
+    OptimizationProposal,
+    PolicyStatus,
+    VerificationMode,
+)
 
 
 class PreviewGenerator:
@@ -24,6 +30,16 @@ class PreviewGenerator:
         if not enabled:
             return text
         return f"{color}{text}{self.RESET}"
+
+    @staticmethod
+    def _rule_label(rule_id: object) -> str:
+        """Return a display label without assuming the value is a RuleID."""
+        return str(getattr(rule_id, "value", rule_id))
+
+    @staticmethod
+    def _enum_label(value: object) -> str:
+        """Return a display label for an enum-like value."""
+        return str(getattr(value, "value", value))
 
     def generate_unified_diff(
         self, result: AnalysisResult, context_lines: int = 3
@@ -53,13 +69,23 @@ class PreviewGenerator:
         """Format a detailed preview block for a single OptimizationProposal."""
         lines = []
 
-        # Determine status badge
-        if proposal.is_safe and proposal.verified:
-            status = "SAFE & VERIFIED"
+        # Determine status badge. A policy block is distinct from a safety
+        # hazard or a verification failure.
+        if proposal.is_applicable:
+            status = "SAFE & VERIFIED (STATIC)"
             status_color = self.GREEN
-        elif not proposal.is_safe:
+        elif not proposal.is_safe or proposal.hazards:
             status = "BLOCKED (UNSAFE)"
             status_color = self.RED
+        elif proposal.policy_status is not PolicyStatus.ALLOWED or proposal.policy_reason:
+            status = "DISABLED (POLICY)"
+            status_color = self.YELLOW
+        elif proposal.verification_mode is VerificationMode.DYNAMIC:
+            status = "BLOCKED (DYNAMIC UNAVAILABLE)"
+            status_color = self.YELLOW
+        elif proposal.verification_mode is not VerificationMode.STATIC:
+            status = "BLOCKED (VERIFICATION MODE)"
+            status_color = self.YELLOW
         else:  # is_safe and not verified
             status = "ROLLED BACK (UNVERIFIED)"
             status_color = self.YELLOW
@@ -68,13 +94,14 @@ class PreviewGenerator:
 
         # Header
         header = self._colorize(
-            f"Line {proposal.lineno} [{proposal.rule_id.value}] {proposal.description} {badge}",
+            f"Line {proposal.lineno} [{self._rule_label(proposal.rule_id)}] "
+            f"{proposal.description} {badge}",
             self.CYAN,
             color,
         )
         lines.append(header)
 
-        if proposal.is_safe and proposal.verified:
+        if proposal.is_applicable:
             # Safe & verified
             orig_label = self._colorize("- Original:", self.RED, color)
             trans_label = self._colorize("+ Transformed:", self.GREEN, color)
@@ -86,8 +113,9 @@ class PreviewGenerator:
             lines.append(self._indent(proposal.transformed_code, "  "))
             lines.append("")
             lines.append(f"Verification: {proposal.verification_notes}")
+            lines.append(f"Verification mode: {self._enum_label(proposal.verification_mode)}")
 
-        elif not proposal.is_safe:
+        elif not proposal.is_safe or proposal.hazards:
             # Blocked (unsafe)
             lines.append("Original:")
             lines.append(self._indent(proposal.original_code, "  "))
@@ -98,13 +126,31 @@ class PreviewGenerator:
                     f"[!] {hazard.hazard_type}: {hazard.description} (line {hazard.lineno})"
                 )
                 lines.append(f"  {self._colorize(hazard_str, self.RED, color)}")
+            if proposal.policy_reason:
+                lines.append("")
+                lines.append(f"Policy: {proposal.policy_reason}")
+
+        elif proposal.policy_status is not PolicyStatus.ALLOWED or proposal.policy_reason:
+            # Disabled or quarantined by policy.
+            lines.append("Original:")
+            lines.append(self._indent(proposal.original_code, "  "))
+            lines.append("")
+            lines.append(f"Policy Decision: {proposal.policy_reason}")
+            lines.append(f"Policy status: {self._enum_label(proposal.policy_status)}")
+            lines.append("Source is unchanged.")
 
         else:
-            # Rolled back (unverified)
+            # Rolled back (unverified), including unavailable verification modes.
             lines.append("Original:")
             lines.append(self._indent(proposal.original_code, "  "))
             lines.append("")
             lines.append(f"Rollback Reason: {proposal.verification_notes}")
+            mode = getattr(
+                proposal.verification_mode,
+                "value",
+                proposal.verification_mode,
+            )
+            lines.append(f"Verification mode: {mode}")
 
         return "\n".join(lines)
 
@@ -125,8 +171,8 @@ class PreviewGenerator:
         # Summary counts
         total = len(result.proposals)
         safe_verified = len(result.safe_proposals)
-        # Blocked includes unsafe + safe but unverified
-        blocked_count = len([p for p in result.proposals if not (p.is_safe and p.verified)])
+        # Blocked includes unsafe, unverified, and policy-blocked proposals.
+        blocked_count = len(result.blocked_proposals)
 
         summary = (
             f"Total candidates: {total}, "
@@ -147,9 +193,7 @@ class PreviewGenerator:
 
         # Blocked/unverified proposals
         if show_blocked:
-            blocked_proposals = [
-                p for p in result.proposals if not (p.is_safe and p.verified)
-            ]
+            blocked_proposals = result.blocked_proposals
             if blocked_proposals:
                 section_title = self._colorize(
                     "--- Blocked / Unverified Proposals ---", self.RED, color
@@ -194,24 +238,61 @@ class PreviewGenerator:
             ]
 
             proposals_data.append({
-                "rule_id": proposal.rule_id.value,
+                "rule_id": getattr(
+                    proposal.rule_id, "value", str(proposal.rule_id)
+                ),
                 "description": proposal.description,
                 "lineno": proposal.lineno,
                 "original_code": proposal.original_code,
                 "transformed_code": proposal.transformed_code,
                 "is_safe": proposal.is_safe,
                 "verified": proposal.verified,
+                "applicable": proposal.is_applicable,
+                "verification_mode": getattr(
+                    proposal.verification_mode,
+                    "value",
+                    str(proposal.verification_mode),
+                ),
                 "verification_notes": proposal.verification_notes,
+                "policy_status": getattr(
+                    proposal.policy_status,
+                    "value",
+                    str(proposal.policy_status),
+                ),
+                "policy_reason": proposal.policy_reason,
                 "hazards": hazards_data,
             })
 
         report = {
             "file_path": result.file_path,
-            "has_changes": bool(result.safe_proposals and result.original_source != result.transformed_source),
+            "has_changes": bool(
+                result.safe_proposals
+                and result.original_source != result.transformed_source
+            ),
             "summary": {
                 "total_candidates": len(result.proposals),
                 "safe_verified_count": len(result.safe_proposals),
-                "blocked_count": len([p for p in result.proposals if not (p.is_safe and p.verified)]),
+                "blocked_count": len(result.blocked_proposals),
+                "disabled_by_policy_count": len(
+                    [
+                        p
+                        for p in result.proposals
+                        if p.policy_status
+                        in (
+                            PolicyStatus.RULE_DISABLED,
+                            PolicyStatus.RULE_QUARANTINED,
+                            PolicyStatus.UNKNOWN_RULE,
+                        )
+                    ]
+                ),
+                "policy_blocked_count": len(
+                    [
+                        p
+                        for p in result.proposals
+                        if p.policy_reason
+                        or p.policy_status is not PolicyStatus.ALLOWED
+                    ]
+                ),
             },
             "proposals": proposals_data,
             "unified_diff": diff,

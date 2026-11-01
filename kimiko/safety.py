@@ -5,7 +5,13 @@ for candidate optimization patterns.
 """
 
 import ast
-from kimiko.models import CandidatePattern, SafetyHazard
+from collections.abc import Collection
+
+from kimiko.models import CandidatePattern, RuleID, SafetyHazard
+
+_MUTATING_METHODS = frozenset(
+    {"append", "pop", "remove", "clear", "extend", "insert", "sort", "reverse"}
+)
 
 
 class SafetyAnalyzer:
@@ -15,18 +21,35 @@ class SafetyAnalyzer:
         """Analyze a candidate pattern and return any safety hazards."""
         hazards: list[SafetyHazard] = []
 
-        if candidate.rule_id == RuleID.LOOP_TO_COMP:
-            hazards.extend(self._check_loop_to_comp_safety(candidate))
-        elif candidate.rule_id == RuleID.DICT_GET:
-            hazards.extend(self._check_dict_get_safety(candidate))
-        elif candidate.rule_id == RuleID.LIST_TO_SET_IN:
-            hazards.extend(self._check_list_to_set_in_safety(candidate))
-        elif candidate.rule_id in (RuleID.SET_COMP, RuleID.DICT_COMP):
-            hazards.extend(self._check_set_dict_comp_safety(candidate))
-        elif candidate.rule_id == RuleID.ANY_ALL_LOOP:
-            hazards.extend(self._check_any_all_loop_safety(candidate))
-        elif candidate.rule_id == RuleID.IDENTITY_COMPARE:
-            hazards.extend(self._check_identity_compare_safety(candidate))
+        if not isinstance(candidate.rule_id, RuleID):
+            return [SafetyHazard(
+                hazard_type="UNKNOWN_RULE",
+                description=f"Unknown candidate rule: {candidate.rule_id!r}",
+                lineno=getattr(candidate, "lineno", 0),
+            )]
+
+        try:
+            if candidate.rule_id == RuleID.LOOP_TO_COMP:
+                hazards.extend(self._check_loop_to_comp_safety(candidate))
+            elif candidate.rule_id == RuleID.DICT_GET:
+                hazards.extend(self._check_dict_get_safety(candidate))
+            elif candidate.rule_id == RuleID.LIST_TO_SET_IN:
+                hazards.extend(self._check_list_to_set_in_safety(candidate))
+            elif candidate.rule_id in (RuleID.SET_COMP, RuleID.DICT_COMP):
+                hazards.extend(self._check_set_dict_comp_safety(candidate))
+            elif candidate.rule_id == RuleID.ANY_ALL_LOOP:
+                hazards.extend(self._check_any_all_loop_safety(candidate))
+            elif candidate.rule_id == RuleID.IDENTITY_COMPARE:
+                hazards.extend(self._check_identity_compare_safety(candidate))
+        except Exception as exc:  # noqa: BLE001 - malformed claims fail closed
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description=(
+                    "Safety analysis could not establish the candidate's "
+                    f"preconditions: {type(exc).__name__}: {exc}"
+                ),
+                lineno=getattr(candidate, "lineno", 0),
+            ))
 
         return hazards
 
@@ -47,25 +70,38 @@ class SafetyAnalyzer:
             if self._is_name_used_in_stmts(loop_var, following_stmts):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is used after the loop; comprehension would not leak it",
+                    description=(
+                        f"Loop variable '{loop_var}' is used after the loop; "
+                        "comprehension would not leak it"
+                    ),
                     lineno=candidate.lineno,
                 ))
             # Also check if nested inside another loop that reads loop_var
             if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_var):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is read by outer loop; comprehension would change scope",
+                    description=(
+                        f"Loop variable '{loop_var}' is read by outer loop; "
+                        "comprehension would change scope"
+                    ),
                     lineno=candidate.lineno,
                 ))
 
         # SELF_REFERENCE: Check if target_variable is referenced in iterable, elt, or cond
         target_var = candidate.target_variable
         if target_var:
-            for node, node_name in [(iterable_node, "iterable"), (elt_node, "element"), (cond_node, "condition")]:
+            for node, node_name in [
+                (iterable_node, "iterable"),
+                (elt_node, "element"),
+                (cond_node, "condition"),
+            ]:
                 if node and self._contains_name_load(node, target_var):
                     hazards.append(SafetyHazard(
                         hazard_type="SELF_REFERENCE",
-                        description=f"Target list '{target_var}' is referenced in {node_name}; comprehension would change semantics",
+                        description=(
+                            f"Target list '{target_var}' is referenced in "
+                            f"{node_name}; comprehension would change semantics"
+                        ),
                         lineno=candidate.lineno,
                     ))
 
@@ -78,12 +114,72 @@ class SafetyAnalyzer:
                         description=f"Yield/await/walrus operator in {node_name} has side effects",
                         lineno=candidate.lineno,
                     ))
-                if iterable_node and self._calls_method_on(node, iterable_node, {"append", "pop", "remove", "clear", "extend", "insert", "sort", "reverse"}):
+                if iterable_node and self._calls_method_on(
+                    node, iterable_node, _MUTATING_METHODS
+                ):
                     hazards.append(SafetyHazard(
                         hazard_type="SIDE_EFFECT_HAZARD",
                         description=f"{node_name} mutates the iterable being iterated over",
                         lineno=candidate.lineno,
                     ))
+
+        # Any expression that can raise or perform observable work makes the
+        # original loop's partial-progress behavior visible.  A comprehension
+        # assigns the target only after the whole iteration completes, so these
+        # cases cannot be treated as equivalent without stronger proof.
+        risky_nodes = [iterable_node, elt_node, cond_node]
+        if any(
+            node is not None and self._contains_call_or_risky_expression(node)
+            for node in risky_nodes
+        ):
+            hazards.append(SafetyHazard(
+                hazard_type="EXCEPTION_VISIBILITY",
+                description=(
+                    "Candidate expressions may raise or cause observable work; "
+                    "the loop's partial mutation/exception behavior cannot be preserved"
+                ),
+                lineno=candidate.lineno,
+            ))
+            hazards.append(SafetyHazard(
+                hazard_type="PARTIAL_MUTATION",
+                description=(
+                    "Target list may remain partially populated if evaluation raises "
+                    "before the comprehension assignment"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        for_node = metadata.get("for_node")
+        if isinstance(for_node, ast.AST):
+            if target_var and self._target_is_indirectly_used(for_node, target_var):
+                hazards.append(SafetyHazard(
+                    hazard_type="ALIASING",
+                    description=(
+                        f"Target list '{target_var}' is used indirectly in the loop; "
+                        "aliasing through calls or closures cannot be ruled out"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+            if self._contains_closure_reference(for_node):
+                hazards.append(SafetyHazard(
+                    hazard_type="CLOSURE_CAPTURE",
+                    description=(
+                        "Loop contains a nested function/lambda whose closure or "
+                        "execution timing may differ in a comprehension"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+            if loop_var and self._name_captured_by_closure(
+                loop_var, following_stmts
+            ):
+                hazards.append(SafetyHazard(
+                    hazard_type="CLOSURE_CAPTURE",
+                    description=(
+                        f"Loop variable '{loop_var}' is captured after the loop; "
+                        "comprehension scoping would change the closure"
+                    ),
+                    lineno=candidate.lineno,
+                ))
 
         return hazards
 
@@ -100,7 +196,24 @@ class SafetyAnalyzer:
         if default_node and not self._is_safe_default(default_node):
             hazards.append(SafetyHazard(
                 hazard_type="EAGER_EVALUATION_HAZARD",
-                description="Default expression has side effects or may raise; dict.get() evaluates it eagerly",
+                description=(
+                    "Default expression has side effects or may raise; "
+                    "dict.get() evaluates it eagerly"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # CUSTOM_MAPPING_SEMANTICS: ``.get`` is not guaranteed to be
+        # builtin-dict behaviour for an arbitrary mapping object.  The analyzer
+        # currently only produces Name mappings, so this is conservatively
+        # rejected unless the mapping is a literal dictionary.
+        if dict_node is not None and not isinstance(dict_node, ast.Dict):
+            hazards.append(SafetyHazard(
+                hazard_type="CUSTOM_MAPPING_SEMANTICS",
+                description=(
+                    "Mapping expression is not a literal dict; custom .get "
+                    "semantics cannot be ruled out"
+                ),
                 lineno=candidate.lineno,
             ))
 
@@ -108,14 +221,20 @@ class SafetyAnalyzer:
         if key_node and not self._is_simple_expression(key_node):
             hazards.append(SafetyHazard(
                 hazard_type="EXPRESSION_REEVALUATION_HAZARD",
-                description="Key expression is not a simple name/constant; evaluation count changes",
+                description=(
+                    "Key expression is not a simple name/constant; "
+                    "evaluation count changes"
+                ),
                 lineno=candidate.lineno,
             ))
 
         if dict_node and not self._is_simple_expression(dict_node):
             hazards.append(SafetyHazard(
                 hazard_type="EXPRESSION_REEVALUATION_HAZARD",
-                description="Dict expression is not a simple name/constant; evaluation count changes",
+                description=(
+                    "Dict expression is not a simple name/constant; "
+                    "evaluation count changes"
+                ),
                 lineno=candidate.lineno,
             ))
 
@@ -130,12 +249,60 @@ class SafetyAnalyzer:
         if not list_node:
             return hazards
 
+        # UNHASHABLE_LEFT_OPERAND / CUSTOM_EQUALITY_OR_HASH: list membership
+        # accepts unhashable and custom-equality left operands, while set
+        # membership requires a usable hash and may invoke different equality
+        # and hash methods.  Only builtin literal constants can be accepted.
+        left_node = metadata.get("left_node")
+        if left_node is None:
+            hazards.append(SafetyHazard(
+                hazard_type="UNHASHABLE_LEFT_OPERAND",
+                description="Missing left operand; membership semantics unproven",
+                lineno=candidate.lineno,
+            ))
+        elif isinstance(left_node, ast.Name):
+            hazards.append(SafetyHazard(
+                hazard_type="UNHASHABLE_LEFT_OPERAND",
+                description=(
+                    f"Left operand '{left_node.id}' has unknown runtime type; "
+                    "set membership may raise for unhashable values"
+                ),
+                lineno=candidate.lineno,
+            ))
+            hazards.append(SafetyHazard(
+                hazard_type="CUSTOM_EQUALITY_OR_HASH",
+                description=(
+                    f"Left operand '{left_node.id}' may have custom equality or "
+                    "hash behavior"
+                ),
+                lineno=candidate.lineno,
+            ))
+        elif not isinstance(left_node, ast.Constant):
+            hazards.append(SafetyHazard(
+                hazard_type="UNHASHABLE_LEFT_OPERAND",
+                description=(
+                    "Left operand is not a literal constant; set membership "
+                    "may reject an unhashable value"
+                ),
+                lineno=candidate.lineno,
+            ))
+            hazards.append(SafetyHazard(
+                hazard_type="CUSTOM_EQUALITY_OR_HASH",
+                description=(
+                    "Left operand may have custom equality or hash behavior"
+                ),
+                lineno=candidate.lineno,
+            ))
+
         # UNHASHABLE_ELEMENT: Check if all elements are hashable constants
         for i, elt in enumerate(list_node.elts):
             if not self._is_hashable_constant(elt):
                 hazards.append(SafetyHazard(
                     hazard_type="UNHASHABLE_ELEMENT",
-                    description=f"Element {i} in list is not a hashable constant; set conversion would fail",
+                    description=(
+                        f"Element {i} in list is not a hashable constant; "
+                        "set conversion would fail"
+                    ),
                     lineno=candidate.lineno,
                 ))
                 break  # One is enough to block
@@ -173,7 +340,10 @@ class SafetyAnalyzer:
             if self._is_name_used_in_stmts(loop_var, following_stmts):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is used after the loop; comprehension would not leak it",
+                    description=(
+                        f"Loop variable '{loop_var}' is used after the loop; "
+                        "comprehension would not leak it"
+                    ),
                     lineno=candidate.lineno,
                 ))
             # Also check if nested inside another loop that reads loop_var
@@ -181,7 +351,10 @@ class SafetyAnalyzer:
             if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_var):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is read by outer loop; comprehension would change scope",
+                    description=(
+                        f"Loop variable '{loop_var}' is read by outer loop; "
+                        "comprehension would change scope"
+                    ),
                     lineno=candidate.lineno,
                 ))
 
@@ -192,7 +365,10 @@ class SafetyAnalyzer:
             if iterable_node and self._contains_name_load(iterable_node, target_var):
                 hazards.append(SafetyHazard(
                     hazard_type="SELF_REFERENCE",
-                    description=f"Target '{target_var}' is referenced in iterable; comprehension would change semantics",
+                    description=(
+                        f"Target '{target_var}' is referenced in iterable; "
+                        "comprehension would change semantics"
+                    ),
                     lineno=candidate.lineno,
                 ))
 
@@ -207,10 +383,15 @@ class SafetyAnalyzer:
                     if self._contains_yield_await_namedexpr(node):
                         hazards.append(SafetyHazard(
                             hazard_type="SIDE_EFFECT_HAZARD",
-                            description=f"Yield/await/walrus operator in {node_name} has side effects",
+                            description=(
+                                "Yield/await/walrus operator in "
+                                f"{node_name} has side effects"
+                            ),
                             lineno=candidate.lineno,
                         ))
-                    if iterable_node and self._calls_method_on(node, iterable_node, {"append", "pop", "remove", "clear", "extend", "insert", "sort", "reverse"}):
+                    if iterable_node and self._calls_method_on(
+                    node, iterable_node, _MUTATING_METHODS
+                ):
                         hazards.append(SafetyHazard(
                             hazard_type="SIDE_EFFECT_HAZARD",
                             description=f"{node_name} mutates the iterable being iterated over",
@@ -236,14 +417,20 @@ class SafetyAnalyzer:
             if self._is_name_used_in_stmts(loop_var, following_stmts):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is used after the loop; any()/all() would not leak it",
+                    description=(
+                        f"Loop variable '{loop_var}' is used after the loop; "
+                        "any()/all() would not leak it"
+                    ),
                     lineno=candidate.lineno,
                 ))
             # Also check if nested inside another loop that reads loop_var
             if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_var):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Loop variable '{loop_var}' is read by outer loop; any()/all() would change scope",
+                    description=(
+                        f"Loop variable '{loop_var}' is read by outer loop; "
+                        "any()/all() would change scope"
+                    ),
                     lineno=candidate.lineno,
                 ))
 
@@ -252,7 +439,10 @@ class SafetyAnalyzer:
             if self._is_name_used_in_stmts(target_var, following_stmts):
                 hazards.append(SafetyHazard(
                     hazard_type="SCOPE_LEAK",
-                    description=f"Accumulator '{target_var}' is used after the loop; any()/all() would not preserve final value",
+                    description=(
+                        f"Accumulator '{target_var}' is used after the loop; "
+                        "any()/all() would not preserve final value"
+                    ),
                     lineno=candidate.lineno,
                 ))
 
@@ -263,7 +453,10 @@ class SafetyAnalyzer:
                 if node and self._contains_name_load(node, target_var):
                     hazards.append(SafetyHazard(
                         hazard_type="SELF_REFERENCE",
-                        description=f"Accumulator '{target_var}' is referenced in {node_name}; any()/all() would change semantics",
+                        description=(
+                            f"Accumulator '{target_var}' is referenced in "
+                            f"{node_name}; any()/all() would change semantics"
+                        ),
                         lineno=candidate.lineno,
                     ))
 
@@ -276,7 +469,9 @@ class SafetyAnalyzer:
                         description=f"Yield/await/walrus operator in {node_name} has side effects",
                         lineno=candidate.lineno,
                     ))
-                if iterable_node and self._calls_method_on(node, iterable_node, {"append", "pop", "remove", "clear", "extend", "insert", "sort", "reverse"}):
+                if iterable_node and self._calls_method_on(
+                    node, iterable_node, _MUTATING_METHODS
+                ):
                     hazards.append(SafetyHazard(
                         hazard_type="SIDE_EFFECT_HAZARD",
                         description=f"{node_name} mutates the iterable being iterated over",
@@ -287,7 +482,7 @@ class SafetyAnalyzer:
 
     def _check_identity_compare_safety(self, candidate: CandidatePattern) -> list[SafetyHazard]:
         """Check safety of identity compare transformation.
-        
+
         This is inherently safe in Python (PEP 8 mandates `is None`),
         but we still do a sanity check.
         """
@@ -310,14 +505,16 @@ class SafetyAnalyzer:
                 return True
         return False
 
-    def _contains_name_load_with_shadowing(self, node: ast.AST, name: str, shadowed: set[str]) -> bool:
+    def _contains_name_load_with_shadowing(
+        self, node: ast.AST, name: str, shadowed: set[str]
+    ) -> bool:
         """Check if AST node contains a Name load of the given name, accounting for shadowing.
-        
+
         Args:
             node: The AST node to check
             name: The variable name to look for
             shadowed: Set of variable names that are shadowed in the current scope
-            
+
         Returns:
             True if the name is loaded in a context where it's not shadowed
         """
@@ -337,8 +534,9 @@ class SafetyAnalyzer:
                 # Function definitions create new scopes - stop traversing
                 # The function's body will be checked separately if needed
                 continue
-            elif isinstance(n, (ast.For, ast.While)):
-                # For loops create new scope for the target variable
+            elif isinstance(n, (ast.For, ast.AsyncFor)):
+                # For loops bind their target in the enclosing scope. While
+                # loops have no target and must not be treated like For nodes.
                 # Check if the target shadows our name
                 if isinstance(n.target, ast.Name) and n.target.id == name:
                     # The target shadows the name in the loop body
@@ -358,7 +556,9 @@ class SafetyAnalyzer:
                         if self._contains_name_load_with_shadowing(n.iter, name, shadowed | {name}):
                             return True
                         for if_clause in n.ifs:
-                            if self._contains_name_load_with_shadowing(if_clause, name, shadowed | {name}):
+                            if self._contains_name_load_with_shadowing(
+                                if_clause, name, shadowed | {name}
+                            ):
                                 return True
                         continue
                     # Check the iter and ifs in the outer scope
@@ -384,7 +584,86 @@ class SafetyAnalyzer:
                 return True
         return False
 
-    def _calls_method_on(self, node: ast.AST, target_node: ast.AST, method_names: set[str]) -> bool:
+    def _contains_call_or_risky_expression(self, node: ast.AST) -> bool:
+        """Return True for expressions whose exceptions/side effects matter."""
+        risky = (
+            ast.Call,
+            ast.Await,
+            ast.Yield,
+            ast.YieldFrom,
+            ast.NamedExpr,
+            ast.Lambda,
+            ast.ListComp,
+            ast.SetComp,
+            ast.DictComp,
+            ast.GeneratorExp,
+            # These operations can raise or invoke user-defined dunder methods
+            # whose timing differs between a loop and a comprehension.
+            ast.Subscript,
+            ast.Attribute,
+            ast.Compare,
+            ast.BoolOp,
+            ast.IfExp,
+            ast.UnaryOp,
+        )
+        for child in ast.walk(node):
+            if isinstance(child, risky):
+                return True
+            if isinstance(child, ast.BinOp) and isinstance(
+                child.op,
+                (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.MatMult),
+            ):
+                return True
+        return False
+
+    def _target_is_indirectly_used(self, node: ast.AST, target_var: str) -> bool:
+        """Detect target use other than the recognized append receiver."""
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
+                if any(
+                    isinstance(arg, ast.Name) and arg.id == target_var
+                    for arg in child.args
+                ):
+                    return True
+                if any(
+                    keyword.value is not None
+                    and isinstance(keyword.value, ast.Name)
+                    and keyword.value.id == target_var
+                    for keyword in child.keywords
+                ):
+                    return True
+            if isinstance(child, ast.Lambda) and self._contains_name_load(
+                child, target_var
+            ):
+                return True
+            if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and self._contains_name_load(child, target_var):
+                return True
+        return False
+
+    def _contains_closure_reference(self, node: ast.AST) -> bool:
+        """Detect nested functions/lambdas whose timing or scope may change."""
+        return any(
+            isinstance(child, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef))
+            for child in ast.walk(node)
+        )
+
+    def _name_captured_by_closure(self, name: str, stmts: list[ast.AST]) -> bool:
+        """Detect a later nested function/lambda that captures ``name``."""
+        for stmt in stmts:
+            for node in ast.walk(stmt):
+                if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if self._contains_name_load(node, name):
+                        return True
+        return False
+
+    def _calls_method_on(
+        self,
+        node: ast.AST,
+        target_node: ast.AST,
+        method_names: Collection[str],
+    ) -> bool:
         """Check if node calls any of the method_names on target_node."""
         if not isinstance(target_node, ast.Name):
             return False
@@ -398,22 +677,26 @@ class SafetyAnalyzer:
         return False
 
     def _is_safe_default(self, node: ast.AST) -> bool:
-        """Check if default expression is a safe constant/literal."""
-        # Safe: ast.Constant (int, float, str, bytes, bool, None, Ellipsis)
+        """Return True only for literals that cannot raise or run user code.
+
+        A bare Name is deliberately not safe: it may be unbound (raising
+        NameError only on the missing-key path today) or rebound to an object
+        with observable load behavior.  The transformation moves it into an
+        eagerly evaluated argument, so equivalence is not established.
+        """
         if isinstance(node, ast.Constant):
             return True
-        # Safe: empty containers of constants
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
-            if not node.elts and not (isinstance(node, ast.Dict) and (node.keys or node.values)):
-                return True
-            if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-                return all(self._is_safe_default(e) for e in node.elts)
-            if isinstance(node, ast.Dict):
-                return all(self._is_safe_default(k) for k in node.keys if k is not None) and \
-                       all(self._is_safe_default(v) for v in node.values)
-        # Safe: simple name load (variable reference)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            return True
+        if isinstance(node, ast.List):
+            return all(self._is_safe_default(elt) for elt in node.elts)
+        if isinstance(node, ast.Tuple):
+            return all(self._is_safe_default(elt) for elt in node.elts)
+        if isinstance(node, ast.Set):
+            return all(self._is_safe_default(elt) for elt in node.elts)
+        if isinstance(node, ast.Dict):
+            return all(
+                key is not None and self._is_safe_default(key)
+                for key in node.keys
+            ) and all(self._is_safe_default(value) for value in node.values)
         return False
 
     def _is_simple_expression(self, node: ast.AST) -> bool:
@@ -425,14 +708,10 @@ class SafetyAnalyzer:
         return False
 
     def _is_hashable_constant(self, node: ast.AST) -> bool:
-        """Check if node is a hashable constant (int, float, str, bytes, bool, None, or tuple of same)."""
+        """Check for a hashable constant (including tuples of constants)."""
         if isinstance(node, ast.Constant):
             # Constants are hashable (int, float, str, bytes, bool, None, Ellipsis)
             return True
         if isinstance(node, ast.Tuple):
             return all(self._is_hashable_constant(e) for e in node.elts)
         return False
-
-
-# Import RuleID at module level for use in methods
-from kimiko.models import RuleID

@@ -1,10 +1,10 @@
 """Tests for kimiko.analyzer and kimiko.safety modules."""
 
 import ast
-import pytest
+
 from kimiko.analyzer import CodeAnalyzer
+from kimiko.models import RuleID
 from kimiko.safety import SafetyAnalyzer
-from kimiko.models import RuleID, SafetyHazard
 
 
 class TestAnalyzerLoopToComp:
@@ -180,6 +180,21 @@ for x in items:
         hazards = safety.check_candidate(candidates[0])
         assert len(hazards) == 0
 
+    def test_while_loop_does_not_crash_scope_analysis(self):
+        """While nodes have no target and must not be treated as For nodes."""
+        source = """result = []
+for x in items:
+    result.append(x)
+while done:
+    break
+print(x)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        scope_leaks = [h for h in hazards if h.hazard_type == "SCOPE_LEAK"]
+        assert len(scope_leaks) >= 1
+
     def test_scope_leak_loop_var_used_after(self):
         """Test SCOPE_LEAK when loop variable used after loop."""
         source = """result = []
@@ -281,8 +296,8 @@ for x in items:
 class TestSafetyDictGet:
     """Safety tests for DICT_GET rule."""
 
-    def test_safe_dict_get_constant_default(self):
-        """Test safe dict.get with constant default."""
+    def test_dict_get_name_mapping_is_conservatively_rejected(self):
+        """A Name mapping has unknown .get semantics and is blocked."""
         source = """if key in d:
     val = d[key]
 else:
@@ -291,10 +306,10 @@ else:
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert any(h.hazard_type == "CUSTOM_MAPPING_SEMANTICS" for h in hazards)
 
-    def test_safe_dict_get_empty_list_default(self):
-        """Test safe dict.get with empty list default."""
+    def test_dict_get_empty_list_default_still_blocks_unknown_mapping(self):
+        """Literal defaults are safe, but a Name mapping remains unproven."""
         source = """if key in d:
     val = d[key]
 else:
@@ -303,10 +318,11 @@ else:
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert any(h.hazard_type == "CUSTOM_MAPPING_SEMANTICS" for h in hazards)
+        assert not any(h.hazard_type == "EAGER_EVALUATION_HAZARD" for h in hazards)
 
-    def test_safe_dict_get_simple_name_default(self):
-        """Test safe dict.get with simple variable default."""
+    def test_dict_get_simple_name_default_is_eager_and_rejected(self):
+        """A Name default is evaluated eagerly and may be unbound or rebound."""
         source = """if key in d:
     val = d[key]
 else:
@@ -315,7 +331,18 @@ else:
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert any(h.hazard_type == "EAGER_EVALUATION_HAZARD" for h in hazards)
+
+    def test_dict_get_ast_dict_default_does_not_crash(self):
+        """Regression: ast.Dict defaults must not access .elts."""
+        source = """if key in d:
+    val = d[key]
+else:
+    val = {'a': 1}"""
+        candidate = CodeAnalyzer(source).find_candidates()[0]
+        hazards = SafetyAnalyzer().check_candidate(candidate)
+        # The literal default is safe, but the mapping name is unproven.
+        assert all(h.hazard_type != "EAGER_EVALUATION_HAZARD" for h in hazards)
 
     def test_eager_evaluation_function_call(self):
         """Test EAGER_EVALUATION_HAZARD with function call default."""
@@ -366,7 +393,9 @@ else:
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         # Manually modify the candidate to have a complex key for testing
-        candidates[0].metadata["key_node"] = ast.Call(func=ast.Name(id="get_key", ctx=ast.Load()), args=[], keywords=[])
+        candidates[0].metadata["key_node"] = ast.Call(
+            func=ast.Name(id="get_key", ctx=ast.Load()), args=[], keywords=[]
+        )
         hazards = safety.check_candidate(candidates[0])
         reevaluation = [h for h in hazards if h.hazard_type == "EXPRESSION_REEVALUATION_HAZARD"]
         assert len(reevaluation) >= 1
@@ -381,7 +410,9 @@ else:
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         # Manually modify the candidate to have a complex dict for testing
-        candidates[0].metadata["dict_node"] = ast.Call(func=ast.Name(id="get_dict", ctx=ast.Load()), args=[], keywords=[])
+        candidates[0].metadata["dict_node"] = ast.Call(
+            func=ast.Name(id="get_dict", ctx=ast.Load()), args=[], keywords=[]
+        )
         hazards = safety.check_candidate(candidates[0])
         reevaluation = [h for h in hazards if h.hazard_type == "EXPRESSION_REEVALUATION_HAZARD"]
         assert len(reevaluation) >= 1
@@ -390,35 +421,49 @@ else:
 class TestSafetyListToSetIn:
     """Safety tests for LIST_TO_SET_IN rule."""
 
-    def test_safe_hashable_constants(self):
-        """Test safe conversion with hashable constants."""
+    def test_name_left_operand_is_conservatively_rejected(self):
+        """A Name left operand may be unhashable or have custom equality."""
         source = """if x in [1, 2, 3]:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert any(h.hazard_type == "UNHASHABLE_LEFT_OPERAND" for h in hazards)
+        assert any(h.hazard_type == "CUSTOM_EQUALITY_OR_HASH" for h in hazards)
 
-    def test_safe_string_constants(self):
-        """Test safe conversion with string constants."""
+    def test_name_left_operand_with_string_constants_rejected(self):
+        """A Name left operand is rejected even with string constants."""
         source = """if x in ['a', 'b', 'c']:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert any(h.hazard_type == "UNHASHABLE_LEFT_OPERAND" for h in hazards)
 
-    def test_safe_tuple_of_constants(self):
-        """Test safe conversion with tuples of constants."""
+    def test_name_left_operand_with_tuple_constants_rejected(self):
+        """A Name left operand is rejected even with tuple constants."""
         source = """if x in [(1, 2), (3, 4), (5, 6)]:
     pass"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+        assert any(h.hazard_type == "UNHASHABLE_LEFT_OPERAND" for h in hazards)
+
+    def test_unhashable_left_operand_expression(self):
+        """Test UNHASHABLE_LEFT_OPERAND with a container left operand."""
+        source = """if [1] in [1, 2, 3]:
+    pass"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        unhashable_left = [
+            h for h in hazards if h.hazard_type == "UNHASHABLE_LEFT_OPERAND"
+        ]
+        assert len(unhashable_left) == 1
 
     def test_unhashable_list_element(self):
         """Test UNHASHABLE_ELEMENT with list element."""
@@ -541,8 +586,10 @@ if w in [[1], [2], [3]]:
             hazards = safety.check_candidate(c)
             if not hazards:
                 safe_count += 1
-        # Expect 3 safe: loop1, dict_get1, list_to_set1
-        assert safe_count == 3
+        # Conservative M0.1-M0.5 analysis: the first loop is the only
+        # candidate without an additional unproven mapping/membership/exception
+        # hazard. Dict-Name and list-Name membership candidates are rejected.
+        assert safe_count == 1
 
 
 class TestAnalyzerSetComp:
