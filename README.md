@@ -9,19 +9,16 @@ candidate rewrites, checks rule-specific safety hazards, and applies only
 policy-cleared transformations that pass static verification. It is intentionally
 conservative: uncertainty blocks a transformation rather than enabling it.
 
-## M0 Safety Freeze
+## M0/M1.2 Safety Freeze
 
-M0 makes the existing engine safe by default:
+M0 made the existing engine safe by default. M1.2 adds isolation contracts, a signed approval model, a permanently unavailable null backend, and a deny-by-default gate, but no operational dynamic execution:
 
-- **All transformation rules are disabled by default.**
-- Every rule is registered with maturity, default state, verification mode, and
-  safety requirements.
-- A central policy gate is enforced before transformation, before verification
-  is accepted, and before anything is written to disk.
-- **Verification is static-only.** Kimiko never executes analyzed source in the
-  normal workflow.
-- Dynamic verification is a future capability that requires a genuinely isolated
-  execution environment. In M0, dynamic requests are rejected.
+- **All seven transformation rules are disabled by default and quarantined.**
+- Every rule is registered with maturity, default state, verification mode, and safety requirements.
+- A central policy gate is enforced before transformation, before verification is accepted, and before anything is written to disk.
+- **Verification is static-only.** Kimiko never executes analyzed source in the normal workflow.
+- Dynamic verification is a future capability that requires a genuinely isolated execution environment. In M0/M1.2, dynamic requests are rejected.
+- M1.2 adds validated contracts, Ed25519-signed approvals, a permanently unavailable null backend, and a deny-by-default gate. It adds no sandbox runner, no subprocess fallback, and no CLI dynamic command.
 - Quarantined rules cannot be applied, even if requested explicitly.
 - Preview and analysis commands remain read-only.
 
@@ -42,8 +39,18 @@ kimiko/
 ├── verifier.py     # Static rule-specific verification
 ├── preview.py      # Diffs, explanations, and JSON reports
 ├── cli.py          # CLI orchestration
+├── isolation/      # M1.1 contracts, approval loader, null backend, deny gate
+│   ├── errors.py
+│   ├── contracts.py
+│   ├── approval.py
+│   ├── null.py
+│   └── gate.py
 └── __init__.py     # Public API exports
 ```
+
+The isolation package is a separate subsystem. Core analysis, policy,
+transformation, verification, and CLI modules must not import it. It is not part
+of the normal `check`, `diff`, or `apply` paths and cannot execute source.
 
 The transformation flow is:
 
@@ -74,12 +81,9 @@ pip install -e .
 ### `kimiko check` — Analyze without modifying
 
 ```bash
-# Analyze a file or directory. All rules are disabled by default.
+# Analyze a file or directory. All seven rules are currently quarantined.
 kimiko check path/to/file.py
 kimiko check path/to/directory
-
-# Explicitly opt into an experimental rule.
-kimiko check path/to/file.py --enable-rule loop_to_comprehension
 
 # JSON output for programmatic use. A directory produces one JSON array.
 kimiko check path/to/file.py --json
@@ -92,15 +96,20 @@ kimiko check path/to/file.py --color
 ```
 
 By default, `check` reports candidates and policy/safety/verification reasons.
-Use `--no-blocked` to hide blocked proposals. A disabled rule is reported as
+Use `--no-blocked` to hide blocked proposals. A quarantined rule is reported as
 `DISABLED (POLICY)`; an unsafe candidate is `BLOCKED (UNSAFE)`; an unverified
 candidate is `ROLLED BACK (UNVERIFIED)`.
+
+`--enable-rule` remains accepted for compatibility, but it cannot override
+quarantine. Every registered rule is currently rejected by policy, so this
+option does not enable dynamic execution or a quarantined transformation.
 
 ### `kimiko diff` — Show only the changes
 
 ```bash
 # Show a unified diff for policy-cleared, statically verified proposals.
-kimiko diff path/to/file.py --enable-rule loop_to_comprehension
+# While all rules are quarantined, no proposal is eligible.
+kimiko diff path/to/file.py
 
 # Custom context lines.
 kimiko diff path/to/file.py --context 5
@@ -111,21 +120,16 @@ kimiko diff path/to/file.py --context 5
 ### `kimiko apply` — Explicitly write optimizations
 
 ```bash
-# Without --enable-rule, apply is a no-op because all rules are disabled.
-kimiko apply path/to/file.py
+# Apply is a no-op while all registered rules are quarantined.
+kimiko apply path/to/file.py --dry-run
 
-# Explicitly opt in and write policy-cleared, statically verified changes.
-kimiko apply path/to/file.py --enable-rule loop_to_comprehension
-
-# Create .bak backups before modifying.
-kimiko apply path/to/file.py --enable-rule loop_to_comprehension --backup
-
-# Dry run: show what would change without writing.
-kimiko apply path/to/file.py --enable-rule loop_to_comprehension --dry-run
+# Backup and color options remain available for future, policy-cleared rules.
+kimiko apply path/to/file.py --backup --color
 ```
 
 `--enable-rule` is repeatable. Unknown rule names are rejected by the CLI and by
-the policy layer. Quarantined rules are rejected with a clear error.
+the policy layer. Quarantined rules are rejected with a clear error; the option
+cannot un-quarantine a rule.
 
 ### `kimiko rules` — Inspect the registry
 
@@ -152,28 +156,25 @@ blocked = analyze_code(source, "example.py")
 assert blocked.safe_proposals == []
 assert blocked.proposals[0].policy_reason
 
-# Explicit opt-in for an experimental rule.
+# Even explicitly constructing a policy cannot override quarantine.
 policy = RulePolicy(enabled_rules=frozenset({RuleID.LOOP_TO_COMP}))
-result = analyze_code(source, "example.py", policy=policy)
-
-for proposal in result.safe_proposals:
-    assert proposal.verified is True
-    assert proposal.verification_mode.value == "static"
-    print(proposal.transformed_code)
+still_blocked = analyze_code(source, "example.py", policy=policy)
+assert still_blocked.safe_proposals == []
 ```
 
 Manually constructed proposals can also be checked with
 `EquivalenceVerifier(policy=policy)`. The default verifier policy is deny-by-
 default, so a verifier constructed without an explicit policy will reject every
-rule.
+rule. Static evidence remains the only evidence mode that can authorize
+application.
 
 ## Rule Registry and Maturity
 
 | Rule ID | Name | Maturity | Default |
 |---------|------|----------|---------|
-| `loop_to_comprehension` | Loop to list comprehension | Experimental | Disabled |
-| `dict_get_default` | Dictionary get with default | Experimental | Disabled |
-| `list_to_set_in` | List membership to set membership | Experimental | Disabled |
+| `loop_to_comprehension` | Loop to list comprehension | Quarantined | Disabled |
+| `dict_get_default` | Dictionary get with default | Quarantined | Disabled |
+| `list_to_set_in` | List membership to set membership | Quarantined | Disabled |
 | `set_comprehension` | Loop to set comprehension | Quarantined | Disabled |
 | `dict_comprehension` | Loop to dictionary comprehension | Quarantined | Disabled |
 | `any_all_loop` | Boolean loop to `any`/`all` | Quarantined | Disabled |
@@ -181,9 +182,10 @@ rule.
 
 Maturity meanings:
 
-- **Quarantined** — Never applied through the public policy gate.
-- **Experimental** — Disabled unless explicitly enabled; static verification is
-  required.
+- **Quarantined** — Never applied through the public policy gate. All seven
+  registered rules are in this state in M0/M1.2.
+- **Experimental** — Reserved for future rules; disabled unless explicitly
+  enabled and statically verified. No current rule has this maturity.
 - **Stable** — May become default-enabled only after admission requirements are
   met. A default-enabled rule must use static verification.
 
@@ -206,6 +208,22 @@ once. Missing, duplicate, or invalid metadata fails closed at import time.
 Every hazard records a type, description, and line number. A hazard blocks the
 candidate before transformation.
 
+### Verification modes
+
+Kimiko distinguishes four ideas that are often conflated:
+
+- **Static verification (current).** `verifier.py` checks structural
+  preconditions using the AST. It never executes analyzed source.
+- **Dynamic testing (future, unavailable).** Source would run inside an
+  independently approved isolation environment. M1.2 defines contracts, signed
+  approvals, and a deny gate, but provides no operational backend and no runner.
+- **Differential execution (future, unavailable).** Original and transformed
+  programs would run in equivalent isolated environments and their observable
+  behavior compared. This is not implemented.
+- **Formal equivalence proof (not implemented).** A proof over all inputs is a
+  much stronger claim than either static checks or differential tests. Kimiko
+  does not make that claim.
+
 ### Static verification
 
 `verifier.py` performs static checks only:
@@ -220,24 +238,50 @@ candidate before transformation.
 
 The verifier returns `(verified, notes)`. A successful static check means the
 implemented structural preconditions were satisfied; it does not mean arbitrary
-runtime behavior has been exhaustively proven.
+runtime behavior has been exhaustively proven. Static evidence is the only
+evidence mode that can authorize application.
+
+### M1.2 isolation infrastructure
+
+The `kimiko/isolation/` package provides only infrastructure:
+
+- Immutable, validated contracts for execution limits, sandbox configuration,
+  input files, capability reports, sandbox results, and leases.
+- A strict approval-manifest loader that verifies Ed25519 signatures, binds
+  backend ID, exact version, image/runtime digests, capability profile,
+  conformance report, approval-record version, expiration, and the untrusted-source
+  permission.
+- `NullIsolationBackend`, which always reports unavailable and raises on
+  `prepare`; it has no subprocess or shell fallback.
+- `DynamicVerificationGate`, which defaults to deny-all and requires explicit
+  request, trusted enablement, a registered backend, an independent unexpired
+  approval with valid Ed25519 signature, matching fingerprints, a valid threat
+  model, and a valid config.
+
+M1.2 ships no approval manifest, no approved backend, no sandbox runner, and no
+CLI dynamic command or flag. The gate can produce a decision but never calls a
+runner or lease execution method. Dynamic verification remains disabled by
+default even when a test-only backend is approved in a unit test.
 
 ### No analyzed-source execution
 
 The normal analysis path never calls `exec()`, `eval()`, dynamic imports, or
 subprocesses on analyzed source. `verify_snippet_equivalence` is retained only
-as a compatibility boundary and now rejects dynamic requests. In M0:
+as a compatibility boundary and now rejects dynamic requests. In M0/M1.2:
 
 - `VerificationMode.DYNAMIC` is unavailable.
 - Dynamic verification requests fail with an explanation.
-- `--enable-rule` only enables static verification paths.
+- The M1.2 gate is not part of the normal `check`, `diff`, or `apply` paths.
+- `--enable-rule` cannot override quarantine and does not enable dynamic
+  verification.
 
 Future dynamic verification must require explicit authorization and a genuinely
 isolated environment with operating-system restrictions, filesystem controls,
-network restrictions, resource limits, and timeouts. A subprocess alone is not a
+network restrictions, resource limits, and timeouts. A subprocess, virtual
+environment, temporary directory, or restricted user account by itself is not a
 security boundary.
 
-## Known M0 Limitations
+## Known M0/M1.2 Limitations
 
 - Static verification checks structural preconditions; it is not a formal proof
   of equivalence for arbitrary Python programs.
@@ -249,11 +293,78 @@ security boundary.
   operand. A name that holds an unhashable value can make set membership raise
   where list membership returned `False`.
 - Dynamic verification and isolated execution are deliberately unavailable in
-  M0. A subprocess by itself is not treated as a security boundary.
+  M0/M1.2. A subprocess by itself is not treated as a security boundary.
+- M1.2 has no real isolation backend, no runner, and no production approval
+  manifest. The null backend is permanently unavailable.
 - `compile()` is used only to validate syntax/bytecode; it is never followed by
   execution of the analyzed code.
+- Host input acquisition on Windows is unavailable; the POSIX implementation
+  uses `O_NOFOLLOW` but cannot guarantee complete race-free acquisition.
+- Approval manifests must be provisioned out-of-band; no production keys or
+  approvals are shipped.
 
-These limitations are why all rules remain opt-in and several are quarantined.
+These limitations are why all seven rules remain quarantined and disabled by
+default; no rule can currently be opted in.
+
+## Approval Key Lifecycle
+
+Kimiko's dynamic verification (M1.2+) uses Ed25519-signed approval manifests.
+The trust model is deliberately minimal and explicit:
+
+### Trust-Root Provisioning
+- A **trust root** is an immutable set of Ed25519 public keys (`ApprovalTrustRoot`).
+- Each key has a unique `key_id`, the algorithm (`ed25519`), and the 32-byte public key.
+- Trust roots are **not shipped** with Kimiko. They must be provisioned by the
+  deployment environment (e.g., baked into a container image, injected via a
+  secrets manager, or written to a protected filesystem location at deploy time).
+- The trust root is loaded by trusted configuration code at gate construction time.
+
+### Approval Manifests
+- An approval manifest is a JSON document (`manifest_version: 2`) containing
+  a list of signed approval entries.
+- Each entry binds: backend ID, exact version, kind, image/runtime digests,
+  capability profile digest, conformance report digest, threat model (always
+  `untrusted` for analyzed source), issue/expiry timestamps, and the issuer
+  key ID.
+- The payload is signed with the issuer's Ed25519 private key over a canonical
+  JSON serialization (sorted keys, minimal separators, UTF-8).
+- Manifests are verified by `ApprovalVerifier` against the configured trust root.
+- Verification checks: signature validity, expiry, `issued_at` not in the future,
+  issuer key present in trust root, exact schema conformance, no duplicate keys.
+
+### Key Rotation
+- To rotate a key, add the new public key to the trust root (keeping the old
+  key temporarily), issue new approvals signed by the new key, then remove the
+  old key once all approvals it signed have expired.
+- The trust root is immutable at runtime; rotation requires a configuration
+  update and gate reconstruction.
+
+### Key Revocation
+- Revocation is achieved by removing the key ID from the trust root.
+- Any approval signed by a revoked key will fail verification (issuer key not
+  found in trust root).
+- No CRL/OCSP mechanism exists; revocation is immediate upon trust root update.
+
+### Approval Expiration
+- Every approval carries `issued_at` and `expires_at` (timezone-aware UTC).
+- The gate checks expiration at evaluation time using the trusted system clock
+  (`_utcnow()`). No caller-controlled clock is accepted.
+- Expired approvals are rejected at manifest load time and at gate evaluation.
+
+### Trust-Root Fingerprint Changes
+- The trust root's fingerprint (SHA-256 of sorted key IDs + algorithms + public
+  keys) is embedded in every `VerifiedApprovalManifest` and in every
+  `GateDecision` binding.
+- If the trust root changes, the fingerprint changes, and existing decisions
+  become invalid (binding mismatch).
+
+### Why No Production Keys/Approvals Are Shipped
+- Kimiko is a **framework**, not a managed service. The trust root represents
+  the deployment's policy decision about which isolation backends are approved.
+- Shipping keys would imply a default trust decision, contradicting the
+  deny-by-default, opt-in philosophy.
+- Each deployment must explicitly authorize its backends based on its own
+  threat model and conformance evidence.
 
 ## Why a Transformation May Be Blocked
 
@@ -279,9 +390,12 @@ python -m pytest -q
 # Run focused security/policy tests
 python -m pytest -q tests/test_security.py tests/test_policy.py tests/test_rules.py
 
+# Run the M1.2 isolation tests
+python -m pytest -q tests/test_isolation_contracts.py tests/test_isolation_approval.py tests/test_isolation_gate.py tests/test_isolation_boundaries.py
+
 # Type checking and linting (development dependencies)
-python -m mypy kimiko/
-python -m ruff kimiko/
+python -m mypy kimiko
+python -m ruff check kimiko tests
 ```
 
 The test suite includes security regression tests that use sentinel files and

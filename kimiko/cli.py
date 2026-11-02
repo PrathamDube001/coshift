@@ -565,10 +565,10 @@ def cmd_rules(args: argparse.Namespace) -> int:
     safe_print("\n" + "=" * 60)
     safe_print("Core Principle: Correctness first, optimization second.")
     safe_print("All rules are disabled by default.")
-    safe_print("All rules are quarantined in M0.1-M0.5; --enable-rule cannot")
+    safe_print("All rules are quarantined in M1.2; --enable-rule cannot")
     safe_print("activate a quarantined rule until its proof obligations are met.")
     safe_print("Only statically verified, policy-cleared transformations may be applied.")
-    safe_print("Dynamic verification is unavailable in M0.")
+    safe_print("Dynamic verification is unavailable in M1.2.")
 
     return 0
 

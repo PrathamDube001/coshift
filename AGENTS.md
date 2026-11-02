@@ -23,11 +23,18 @@ kimiko/
 ├── transformer.py # Policy-gated AST rewrites → transformed_code
 ├── verifier.py    # Static rule-specific verification → verified: bool
 ├── preview.py     # Diff rendering, human-readable explanations
-└── cli.py         # Entry point, orchestrates pipeline
+├── cli.py         # Entry point, orchestrates pipeline
+└── isolation/     # M1.1 separate subsystem (NO core imports)
+    ├── __init__.py
+    ├── errors.py
+    ├── contracts.py
+    ├── approval.py
+    ├── null.py
+    └── gate.py
 ```
 
 **Import Rules:**
-- `models.py` is imported by ALL modules (leaf in dependency graph)
+- `models.py` is imported by ALL core modules (leaf in dependency graph)
 - `rules.py` imports only `models.py`
 - `policy.py` imports `models.py` + `rules.py`
 - `analyzer.py` imports only `models.py`
@@ -36,6 +43,13 @@ kimiko/
 - `transformer.py` imports `models.py` + `analyzer.py` + `safety.py` + `policy.py` + `verifier.py`
 - `preview.py` imports only `models.py`
 - `cli.py` imports the pipeline modules to orchestrate the CLI
+- `kimiko/isolation/*` imports only the Python standard library and other
+  `kimiko.isolation` modules. It must not import `models.py`, `rules.py`,
+  `policy.py`, `analyzer.py`, `safety.py`, `transformer.py`, `verifier.py`,
+  `preview.py`, or `cli.py`.
+- Core modules must not import `kimiko.isolation`.
+- Core modules and the isolation package must not import `subprocess`, `ctypes`,
+  or `multiprocessing`, and must not execute analyzed source.
 
 ## Development Rules
 1. **Every transformation rule MUST be gated by `rules.py`, `policy.py`, `safety.py`, AND `verifier.py`**
@@ -66,3 +80,20 @@ kimiko/
    - If static verification cannot establish its rule-specific preconditions → block the optimization
    - Static verification is not a formal proof of arbitrary runtime behavior
    - Optimizations are opt-in, not opt-out
+
+6. **Dynamic verification remains disabled in M1.1**
+   - Static evidence is the only evidence mode that may authorize application
+   - The isolation package provides contracts, a null backend, and a deny gate only
+   - There is no sandbox runner, no subprocess fallback, and no dynamic CLI command
+   - No real backend is approved and no production approval manifest ships
+   - A test-only fake backend may exist under `tests/` but must never be enabled in
+     production configuration
+   - Approval must come from trusted configuration, never from backend
+     self-report or caller-supplied booleans
+
+7. **Isolation changes require adversarial tests**
+   - Cover invalid limits, oversized inputs, traversal/absolute paths,
+     symlink/reparse rejection, network enablement, unknown environment
+     variables, malformed digests, malformed/expired/duplicate approvals,
+     unknown backends, forged approval flags, default-deny behavior, import
+     boundaries, and quarantined rules
