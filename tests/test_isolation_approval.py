@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import stat
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -603,3 +606,199 @@ def test_approval_verifier_requires_exact_trust_root() -> None:
     # Subclass construction itself should fail
     with pytest.raises(ContractValidationError, match="subclasses not accepted"):
         FakeTrustRoot(keys=trust_root.keys)
+
+
+# --- Additional manifest adversarial tests ---
+
+def test_verifier_rejects_invalid_signature_length(tmp_path: Path) -> None:
+    """Signature with wrong length is rejected."""
+    trust_root, private_key = _make_test_trust_root()
+    payload = _payload()
+    signature = _sign_approval_payload(payload, private_key)
+    # Truncate signature to wrong length
+    truncated_sig = signature[:32]
+    sig_b64 = base64.urlsafe_b64encode(truncated_sig).decode("ascii").rstrip("=")
+
+    manifest = {
+        "manifest_version": APPROVAL_MANIFEST_VERSION,
+        "approvals": [
+            {
+                "payload": payload._to_canonical_dict(),
+                "signature_algorithm": "ed25519",
+                "signature": sig_b64,
+            }
+        ],
+    }
+    path = tmp_path / "approval.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ApprovalManifestError, match="64 bytes"):
+        _load_with_trust_root(path, trust_root)
+
+
+def test_verifier_rejects_invalid_ed25519_signature(tmp_path: Path) -> None:
+    """Valid base64 but invalid Ed25519 signature is rejected."""
+    trust_root, _ = _make_test_trust_root()
+    payload = _payload()
+    # Create a different key pair and sign with it
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    other_key = Ed25519PrivateKey.generate()
+    wrong_signature = _sign_approval_payload(payload, other_key)
+    sig_b64 = base64.urlsafe_b64encode(wrong_signature).decode("ascii").rstrip("=")
+
+    manifest = {
+        "manifest_version": APPROVAL_MANIFEST_VERSION,
+        "approvals": [
+            {
+                "payload": payload._to_canonical_dict(),
+                "signature_algorithm": "ed25519",
+                "signature": sig_b64,
+            }
+        ],
+    }
+    path = tmp_path / "approval.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ApprovalManifestError, match="signature verification failed"):
+        _load_with_trust_root(path, trust_root)
+
+
+def test_verifier_rejects_duplicate_approval_fields(tmp_path: Path) -> None:
+    """Duplicate keys in approval payload are rejected."""
+    trust_root, private_key = _make_test_trust_root()
+    payload = _payload()
+    manifest = {
+        "manifest_version": APPROVAL_MANIFEST_VERSION,
+        "approvals": [
+            {
+                "payload": {**payload._to_canonical_dict(), "extra_field": "value"},
+                "signature_algorithm": "ed25519",
+                "signature": base64.urlsafe_b64encode(
+                    _sign_approval_payload(payload, private_key)
+                ).decode("ascii").rstrip("="),
+            }
+        ],
+    }
+    path = tmp_path / "approval.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ApprovalManifestError, match="unknown keys"):
+        _load_with_trust_root(path, trust_root)
+
+
+def test_verifier_rejects_missing_approval_field(tmp_path: Path) -> None:
+    """Missing required field in approval is rejected."""
+    trust_root, private_key = _make_test_trust_root()
+    payload = _payload()
+    manifest = {
+        "manifest_version": APPROVAL_MANIFEST_VERSION,
+        "approvals": [
+            {
+                "payload": {
+                    k: v
+                    for k, v in payload._to_canonical_dict().items()
+                    if k != "backend_id"
+                },
+                "signature_algorithm": "ed25519",
+                "signature": base64.urlsafe_b64encode(
+                    _sign_approval_payload(payload, private_key)
+                ).decode("ascii").rstrip("="),
+            }
+        ],
+    }
+    path = tmp_path / "approval.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ApprovalManifestError, match="missing keys"):
+        _load_with_trust_root(path, trust_root)
+
+
+def test_verifier_rejects_truncated_manifest(tmp_path: Path) -> None:
+    """Truncated manifest is rejected."""
+    trust_root, _ = _make_test_trust_root()
+    path = tmp_path / "approval.json"
+    path.write_bytes(b'{"manifest_version": 2, "approvals": [')
+    with pytest.raises(ApprovalManifestError, match="JSON"):
+        _load_with_trust_root(path, trust_root)
+
+
+# --- Manifest symlink/reparse rejection tests ---
+
+def test_manifest_rejects_symlink(tmp_path: Path) -> None:
+    """A manifest symlink is rejected."""
+    trust_root, private_key = _make_test_trust_root()
+    payload = _payload()
+    manifest_bytes = _build_signed_manifest([payload], private_key, "test-key-1")
+
+    # Create a regular manifest file
+    real_path = tmp_path / "real_approval.json"
+    real_path.write_bytes(manifest_bytes)
+
+    # Create a symlink to it
+    link_path = tmp_path / "approval.json"
+    try:
+        link_path.symlink_to(real_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable on this host")
+
+    # Loading via symlink should be rejected
+    with pytest.raises(ApprovalManifestError, match="symlink|reparse"):
+        _load_with_trust_root(link_path, trust_root)
+
+
+def test_manifest_rejects_symlink_to_nonexistent(tmp_path: Path) -> None:
+    """A symlink pointing to a nonexistent target is rejected safely."""
+    link_path = tmp_path / "approval.json"
+    try:
+        link_path.symlink_to(tmp_path / "nonexistent.json")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is unavailable on this host")
+
+    trust_root, _ = _make_test_trust_root()
+    with pytest.raises(ApprovalManifestError):
+        _load_with_trust_root(link_path, trust_root)
+
+
+def test_manifest_rejects_reparse_point(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reparse point is rejected."""
+    trust_root, private_key = _make_test_trust_root()
+    payload = _payload()
+    manifest_bytes = _build_signed_manifest([payload], private_key, "test-key-1")
+
+    path = tmp_path / "approval.json"
+    path.write_bytes(manifest_bytes)
+
+    # Mock lstat to return a reparse point
+    real_lstat = os.lstat
+    target_key = os.path.normcase(os.path.abspath(path))
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    def fake_lstat(path: object) -> object:
+        key = os.path.normcase(os.path.abspath(os.fspath(path)))
+        if key == target_key:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_file_attributes=reparse_flag,
+                st_size=len(manifest_bytes),
+            )
+        return real_lstat(path)
+
+    monkeypatch.setattr("kimiko.isolation.approval.os.lstat", fake_lstat)
+    with pytest.raises(ApprovalManifestError, match="symlink|reparse"):
+        _load_with_trust_root(path, trust_root)
+
+
+def test_manifest_permission_error_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Filesystem permission errors fail closed."""
+    trust_root, private_key = _make_test_trust_root()
+    payload = _payload()
+    manifest_bytes = _build_signed_manifest([payload], private_key, "test-key-1")
+
+    path = tmp_path / "approval.json"
+    path.write_bytes(manifest_bytes)
+
+    # Mock read_bytes to raise PermissionError
+    def fake_read_bytes(self: Path) -> bytes:
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+    with pytest.raises(ApprovalManifestError, match="read"):
+        _load_with_trust_root(path, trust_root)

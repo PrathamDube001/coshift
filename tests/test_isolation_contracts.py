@@ -17,6 +17,8 @@ from unittest.mock import patch
 import pytest
 
 from kimiko.isolation.contracts import (
+    MAX_ARG_COUNT,
+    MAX_HOST_INPUT_BYTES,
     MAX_INPUT_FILE_BYTES,
     MAX_INPUT_FILE_COUNT,
     MAX_MEMORY_BYTES,
@@ -33,9 +35,11 @@ from kimiko.isolation.contracts import (
     SandboxFileObservation,
     SandboxInputFile,
     SandboxResult,
+    _read_regular_file,
+    acquire_host_source_file,
     validate_host_source_path,
 )
-from kimiko.isolation.errors import ContractValidationError
+from kimiko.isolation.errors import ContractValidationError, HostInputError
 
 
 def _digest(label: str) -> str:
@@ -336,6 +340,18 @@ def test_input_file_mode_rejects_special_bits() -> None:
         (("PYTHONHASHSEED", "0"), ("PYTHONHASHSEED", "1")),
         (("BAD-NAME", "value"),),
         (("TZ", "UTC\x00"),),
+        # Control characters in values
+        (("LANG", "en\x01US"),),
+        (("LC_ALL", "en\x1fUS"),),
+        (("TZ", "UTC\nEST"),),
+        (("TZ", "UTC\r"),),
+        (("TZ", "UTC\t"),),
+        (("PYTHONHASHSEED", "0\x1f"),),
+        # Empty variable name
+        (("", "value"),),
+        # Invalid variable name
+        (("INVALID NAME", "value"),),
+        (("1INVALID", "value"),),
     ],
 )
 def test_environment_rejects_unknown_or_malformed_entries(
@@ -358,8 +374,18 @@ def test_argv_rejects_malformed_values(bad_argv: tuple[str, ...]) -> None:
 
 
 def test_argv_count_is_bounded() -> None:
+    # Empty argv should be rejected
     with pytest.raises(ContractValidationError, match="argv"):
-        _config(argv=tuple(f"arg-{index}" for index in range(33)))
+        _config(argv=())
+    # One argument is valid
+    _config(argv=("python",))
+    # Maximum allowed count is accepted
+    max_args = tuple(f"arg-{index}" for index in range(MAX_ARG_COUNT))
+    _config(argv=max_args)
+    # One argument beyond the limit is rejected
+    too_many_args = tuple(f"arg-{index}" for index in range(MAX_ARG_COUNT + 1))
+    with pytest.raises(ContractValidationError, match="argv"):
+        _config(argv=too_many_args)
 
 
 @pytest.mark.parametrize(
@@ -512,3 +538,261 @@ def test_host_source_path_does_not_resolve_symlink_parent(
     source.write_text("x", encoding="utf-8")
     with patch("kimiko.isolation.contracts.os.lstat", wraps=os.lstat):
         assert validate_host_source_path(source, root=root) == source.resolve()
+
+
+# --- Additional guest path validation tests ---
+
+def test_sandbox_input_file_rejects_empty_path() -> None:
+    """Empty string path is rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="", content=b"x")
+
+
+def test_sandbox_input_file_rejects_whitespace_only_path() -> None:
+    """Whitespace-only path is rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="   ", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="\t\n", content=b"x")
+
+
+def test_sandbox_input_file_rejects_parent_traversal() -> None:
+    """Parent directory traversal is rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="../escape.py", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/../../escape.py", content=b"x")
+
+
+def test_sandbox_input_file_rejects_backslash_traversal() -> None:
+    """Backslash traversal is rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work\\..\\escape.py", content=b"x")
+
+
+def test_sandbox_input_file_rejects_nul_character() -> None:
+    """NUL character in path is rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/\x00escape.py", content=b"x")
+
+
+def test_sandbox_input_file_rejects_control_characters() -> None:
+    """Control characters in path are rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/\x01file.py", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/\x1fdata.txt", content=b"x")
+
+
+def test_sandbox_input_file_rejects_invalid_separators() -> None:
+    """Invalid path separators are rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work\\file.py", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work\\sub\\file.py", content=b"x")
+
+
+def test_sandbox_input_file_rejects_windows_reserved_names() -> None:
+    """Windows reserved device names are rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="CON", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/AUX.txt", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/COM1.log", content=b"x")
+
+
+def test_sandbox_input_file_rejects_trailing_dots_and_spaces() -> None:
+    """Trailing dots and spaces are rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/trailing.", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/trailing ", content=b"x")
+
+
+def test_sandbox_input_file_rejects_workspace_escape() -> None:
+    """Paths outside the fixed workspace are rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="etc/passwd", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="other/data.txt", content=b"x")
+    with pytest.raises(ContractValidationError):
+        SandboxInputFile(path="work/../other/data.txt", content=b"x")
+
+
+def test_sandbox_file_observation_rejects_empty_path() -> None:
+    """Empty string path is rejected for file observations."""
+    with pytest.raises(ContractValidationError):
+        SandboxFileObservation(path="", size_bytes=1, digest="a" * 64)
+
+
+def test_sandbox_file_observation_rejects_workspace_escape() -> None:
+    """File observations outside the fixed workspace are rejected."""
+    with pytest.raises(ContractValidationError):
+        SandboxFileObservation(path="../escape.py", size_bytes=1, digest="a" * 64)
+    with pytest.raises(ContractValidationError):
+        SandboxFileObservation(path="other/data.txt", size_bytes=1, digest="a" * 64)
+
+
+def test_sandbox_config_rejects_workspace_escape() -> None:
+    """Workspace outside the fixed guest workspace is rejected."""
+    with pytest.raises(ContractValidationError):
+        _config(workspace="other")
+    with pytest.raises(ContractValidationError):
+        _config(workspace="work/../other")
+
+
+def test_sandbox_config_rejects_writable_paths_outside_workspace() -> None:
+    """Writable paths outside the fixed guest workspace are rejected."""
+    with pytest.raises(ContractValidationError):
+        _config(writable_paths=("other",))
+    with pytest.raises(ContractValidationError):
+        _config(writable_paths=("work/../other",))
+    with pytest.raises(ContractValidationError):
+        _config(writable_paths=("other/data",))
+
+
+# --- Host-input security regression tests ---
+
+def test_acquire_host_source_file_rejects_symlink(tmp_path: Path) -> None:
+    """Symlink in host input path is rejected."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow acquisition only available on POSIX")
+    trust_root = Path(tmp_path) / "root"
+    trust_root.mkdir()
+    target = trust_root / "target.txt"
+    target.write_text("content", encoding="utf-8")
+    link = trust_root / "link.txt"
+    link.symlink_to(target)
+    with pytest.raises(HostInputError, match="symlink|reparse"):
+        acquire_host_source_file("link.txt", root=trust_root)
+
+
+def test_acquire_host_source_file_rejects_reparse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reparse point in host input path is rejected."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow acquisition only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    source = root / "input.txt"
+    source.write_text("content", encoding="utf-8")
+    real_lstat = os.lstat
+    target_key = os.path.normcase(os.path.abspath(source))
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    def fake_lstat(path: object) -> object:
+        key = os.path.normcase(os.path.abspath(os.fspath(path)))
+        if key == target_key:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_file_attributes=reparse_flag,
+            )
+        return real_lstat(path)
+
+    monkeypatch.setattr("kimiko.isolation.contracts.os.lstat", fake_lstat)
+    with pytest.raises(HostInputError, match="symlink|reparse"):
+        acquire_host_source_file("input.txt", root=root)
+
+
+def test_acquire_host_source_file_rejects_directory(tmp_path: Path) -> None:
+    """Directory is rejected as host input."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow acquisition only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    dir_path = root / "directory"
+    dir_path.mkdir()
+    with pytest.raises(HostInputError, match="not a regular file"):
+        acquire_host_source_file("directory", root=root)
+
+
+def test_acquire_host_source_file_rejects_oversized_file(tmp_path: Path) -> None:
+    """Oversized file is rejected."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow acquisition only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    source = root / "large.txt"
+    source.write_bytes(b"x" * (MAX_HOST_INPUT_BYTES + 1))
+    with pytest.raises(HostInputError, match="exceeds maximum"):
+        acquire_host_source_file("large.txt", root=root)
+
+
+def test_acquire_host_source_file_rejects_absolute_path(tmp_path: Path) -> None:
+    """Absolute path is rejected."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow acquisition only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    source = root / "input.txt"
+    source.write_text("content", encoding="utf-8")
+    with pytest.raises(HostInputError, match="relative"):
+        acquire_host_source_file(os.path.abspath(source), root=root)
+
+
+def test_acquire_host_source_file_rejects_path_traversal(tmp_path: Path) -> None:
+    """Path traversal is rejected."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow acquisition only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    (root / "sub").mkdir()
+    source = root / "input.txt"
+    source.write_text("content", encoding="utf-8")
+    with pytest.raises(HostInputError):
+        acquire_host_source_file("sub/../input.txt", root=root)
+
+
+def test_acquire_host_source_file_digest_correctness(tmp_path: Path) -> None:
+    """Acquired file digest matches content."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow acquisition only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    source = root / "input.txt"
+    content = b"test content for digest verification"
+    source.write_bytes(content)
+    acquired = acquire_host_source_file("input.txt", root=root)
+    expected_digest = hashlib.sha256(content).hexdigest()
+    assert acquired.digest == expected_digest
+    assert acquired.content == content
+
+
+def test_read_regular_file_rejects_symlink(tmp_path: Path) -> None:
+    """_read_regular_file rejects symlinks."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow read only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    target = root / "target.txt"
+    target.write_text("content", encoding="utf-8")
+    link = root / "link.txt"
+    link.symlink_to(target)
+    with pytest.raises(HostInputError, match="symlink|reparse"):
+        _read_regular_file(link, max_bytes=1000)
+
+
+def test_read_regular_file_rejects_directory(tmp_path: Path) -> None:
+    """_read_regular_file rejects directories."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow read only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    dir_path = root / "directory"
+    dir_path.mkdir()
+    with pytest.raises(HostInputError, match="not a regular file"):
+        _read_regular_file(dir_path, max_bytes=1000)
+
+
+def test_read_regular_file_rejects_oversized_file(tmp_path: Path) -> None:
+    """_read_regular_file rejects oversized files."""
+    if os.name != "posix":
+        pytest.skip("atomic no-follow read only available on POSIX")
+    root = Path(tmp_path) / "root"
+    root.mkdir()
+    source = root / "large.txt"
+    source.write_bytes(b"x" * 10000)
+    with pytest.raises(HostInputError, match="exceeds maximum"):
+        _read_regular_file(source, max_bytes=1000)
