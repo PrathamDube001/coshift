@@ -4,40 +4,85 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from kimiko import __version__
-from kimiko.models import OptimizationProposal, RuleID
+from kimiko.confirmation import (
+    ConfirmationResult,
+    ConfirmationStatus,
+    evaluate_confirmation,
+)
+from kimiko.discovery import (
+    DiscoveryResult,
+    discover_python_files,
+    discover_python_path,
+)
+from kimiko.discovery import is_unsafe_stat as shared_is_unsafe_stat
+from kimiko.discovery import is_within as shared_is_within
+from kimiko.listing import ListedFile, ProjectListing, build_listing, render_listing
+from kimiko.models import AnalysisResult, OptimizationProposal, RuleID
 from kimiko.policy import RulePolicy
 from kimiko.preview import PreviewGenerator
 from kimiko.rules import iter_rule_specs
+from kimiko.selection import SelectionResult, select_files
 from kimiko.transformer import CodeTransformer
-from kimiko.writer import read_text_file, write_atomic_text
+from kimiko.writer import FileContent, read_text_file, write_atomic_text
+
+# Global flag for JSON mode - when True, interactive output goes to stderr
+_JSON_MODE = False
+
+
+def _set_json_mode(enabled: bool) -> None:
+    """Enable or disable JSON mode globally."""
+    global _JSON_MODE
+    _JSON_MODE = enabled
 
 
 def collect_python_files(path: Path) -> list[Path]:
-    """Collect all .py files from a path (file or directory)."""
-    if path.is_file():
-        if path.suffix == ".py":
-            return [path]
-        return []
-    if path.is_dir():
-        return sorted(path.rglob("*.py"))
-    return []
+    """Collect safe .py files from a path (file or directory).
+
+    This compatibility wrapper returns only files.  Callers that need to
+    report exclusions, unsafe objects, or filesystem errors should use
+    :func:`kimiko.discovery.discover_python_path` directly.
+    """
+    return list(discover_python_path(path).files)
+
+
+def _path_is_missing(path: Path) -> bool:
+    """Return whether a path is absent without hiding other filesystem errors."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
 
 
 def safe_print(*args: object, **kwargs: Any) -> None:
-    """Print text handling encoding errors gracefully."""
+    """Print text handling encoding errors gracefully.
+
+    In JSON mode, output goes to stderr to keep stdout clean for JSON.
+    """
     text = " ".join(str(a) for a in args)
     try:
-        print(text, **kwargs)
+        if _JSON_MODE:
+            print(text, file=sys.stderr, **kwargs)
+        else:
+            print(text, **kwargs)
     except UnicodeEncodeError:
         safe_text = text.encode(
             sys.stdout.encoding or "utf-8", errors="backslashreplace"
         ).decode(sys.stdout.encoding or "utf-8")
-        print(safe_text, **kwargs)
+        if _JSON_MODE:
+            print(safe_text, file=sys.stderr, **kwargs)
+        else:
+            print(safe_text, **kwargs)
 
 
 def safe_print_stderr(*args: object, **kwargs: Any) -> None:
@@ -57,16 +102,113 @@ def print_error(message: str) -> None:
     safe_print_stderr(message)
 
 
-def _json_error_report(file_path: Path | str, reason: str) -> str:
+def _json_error_report(
+    file_path: Path | str,
+    reason: str,
+    *,
+    error_type: str = "processing_error",
+) -> str:
     """Build one valid JSON error entry for machine-readable output."""
     return json.dumps(
         {
             "file_path": str(file_path),
             "error": reason,
-            "error_type": "processing_error",
+            "error_type": error_type,
         },
         indent=2,
     )
+
+
+@dataclass
+class PerFileResult:
+    """Per-file analysis result preserving selection order."""
+
+    relative_path: str
+    result: AnalysisResult | None = None
+    error: str | None = None
+    error_type: str | None = None
+
+
+@dataclass
+class AnalysisRunResult:
+    """Aggregated result of analyzing a confirmed selection."""
+
+    results: list[AnalysisResult]
+    errors: list[tuple[Path, str]]
+    parsing_failures: int
+    other_errors: int
+    total_proposals: int
+    total_safe: int
+    total_blocked: int
+    total_policy_blocked: int
+    _per_file: list[PerFileResult] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self._per_file is None:
+            self._per_file = []
+
+    @property
+    def successfully_analyzed(self) -> int:
+        return len(self.results)
+
+    @property
+    def selected_files(self) -> int:
+        return self.successfully_analyzed + len(self.errors)
+
+    @property
+    def per_file(self) -> list[PerFileResult]:
+        """Return per-file results in selection order (results + errors combined)."""
+        return self._per_file
+
+
+def _report_discovery(result: DiscoveryResult) -> None:
+    """Report intentional exclusions, unsafe skips, and discovery errors."""
+    for issue in result.excluded:
+        print_error(f"Discovery: excluded directory {issue.path}: {issue.reason}")
+    for issue in result.skipped:
+        print_error(f"Warning: Unsafe path skipped: {issue.path}: {issue.reason}")
+    for issue in result.errors:
+        print_error(f"Error: Discovery failed for {issue.path}: {issue.reason}")
+
+
+def _discovery_error_entries(result: DiscoveryResult) -> list[tuple[Path, str]]:
+    """Return discovery errors in the summary's path/reason format."""
+    return [
+        (issue.path, f"Discovery error: {issue.reason}")
+        for issue in result.errors
+    ]
+
+
+def _discovery_skip_entries(result: DiscoveryResult) -> list[tuple[Path, str]]:
+    """Return skipped unsafe paths in the summary's path/reason format."""
+    return [
+        (issue.path, f"Unsafe path skipped: {issue.reason}")
+        for issue in result.skipped
+    ]
+
+
+def _discovery_json_errors(result: DiscoveryResult) -> list[str]:
+    """Return discovery errors as JSON error entries."""
+    return [
+        _json_error_report(
+            issue.path,
+            f"Discovery error: {issue.reason}",
+            error_type="discovery_error",
+        )
+        for issue in result.errors
+    ]
+
+
+def _discovery_json_skips(result: DiscoveryResult) -> list[str]:
+    """Return unsafe skipped paths as JSON error entries."""
+    return [
+        _json_error_report(
+            issue.path,
+            f"Unsafe path skipped: {issue.reason}",
+            error_type="unsafe_path_skipped",
+        )
+        for issue in result.skipped
+    ]
 
 
 def _build_policy(args: argparse.Namespace) -> RulePolicy | None:
@@ -115,6 +257,336 @@ def _describe_error(exc: Exception) -> str:
     if isinstance(exc, UnicodeDecodeError):
         return f"UTF-8 decode error: {exc}"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _is_reparse_stat(stat_result: os.stat_result) -> bool:
+    """Return whether an lstat result carries a Windows reparse attribute.
+
+    This mirrors the logic in kimiko.discovery for revalidation at analysis time.
+    """
+    attributes = getattr(stat_result, "st_file_attributes", None)
+    if attributes is not None:
+        return bool(int(attributes) & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    # If a Windows stat result cannot expose its attributes, fail closed.
+    return os.name == "nt"
+
+
+def _is_symlink_stat(stat_result: os.stat_result) -> bool:
+    """Return whether an lstat result is a symbolic link."""
+    return stat.S_ISLNK(stat_result.st_mode)
+
+
+# Public re-exports of shared discovery helpers for test patching
+def is_unsafe_stat(stat_result: os.stat_result) -> bool:
+    """Return whether an object must never be followed or included.
+
+    Delegates to kimiko.discovery.is_unsafe_stat for consistency.
+    """
+    return shared_is_unsafe_stat(stat_result)
+
+
+def is_within(root: Path, candidate: Path) -> bool:
+    """Return whether a canonical candidate is the root or below it.
+
+    Delegates to kimiko.discovery.is_within for consistency.
+    """
+    return shared_is_within(root, candidate)
+
+
+def _revalidate_and_read(
+    listed_file: ListedFile, discovery_root: Path
+) -> FileContent:
+    """Revalidate a confirmed file at analysis time and read its content.
+
+    Performs fail-closed checks:
+    1. File still exists
+    2. Not a symlink or reparse point (junction)
+    3. Regular file
+    4. Canonical containment within discovery root
+    5. No ancestor in the chain has become an unsafe reparse point
+
+    Raises:
+        FileNotFoundError: If the file disappeared
+        OSError: If any safety check fails or file cannot be read
+    """
+    path = listed_file.path
+    root = discovery_root
+
+    # 1. Must still exist and be stat-able
+    try:
+        stat_result = path.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"File disappeared: {path}") from exc
+    except OSError as exc:
+        raise OSError(f"Cannot inspect {path}: {exc}") from exc
+
+    # 2. Must not be symlink/reparse point
+    if is_unsafe_stat(stat_result):
+        raise OSError(f"File replaced with unsafe object (symlink/junction): {path}")
+
+    # 3. Must be regular file
+    if not stat.S_ISREG(stat_result.st_mode):
+        raise OSError(f"File changed type (not a regular file): {path}")
+
+    # 4. Canonical containment (recompute)
+    try:
+        canonical_path = path.resolve(strict=True)
+        canonical_root = root.resolve(strict=True)
+    except OSError as exc:
+        raise OSError(f"Cannot resolve paths for containment check: {exc}") from exc
+    if not is_within(canonical_root, canonical_path):
+        raise OSError(f"File resolves outside project root: {path}")
+
+    # 5. Ancestor chain: no reparse points introduced
+    # Walk up from path.parent to canonical_root (exclusive)
+    current = path.parent
+    while current != canonical_root and current != current.parent:
+        try:
+            ancestor_stat = current.lstat()
+            if is_unsafe_stat(ancestor_stat):
+                raise OSError(f"Ancestor became unsafe (symlink/junction): {current}")
+        except OSError:
+            raise
+        current = current.parent
+
+    # 6. Read once after all validations pass
+    return read_text_file(path)
+
+
+def _analyze_confirmed_selection(
+    confirmation: ConfirmationResult,
+    policy: RulePolicy,
+    discovery_root: Path,
+) -> AnalysisRunResult:
+    """Analyze only the files in the confirmed selection.
+
+    This function:
+    - Validates the confirmation can proceed
+    - Revalidates each file before reading
+    - Runs static analysis via CodeTransformer
+    - Aggregates metrics
+    - Never writes files or invokes apply paths
+    """
+    if not confirmation.can_proceed:
+        raise RuntimeError(
+            f"Cannot analyze: confirmation status is {confirmation.status.value}"
+        )
+
+    transformer = CodeTransformer(policy=policy)
+
+    results: list[AnalysisResult] = []
+    errors: list[tuple[Path, str]] = []
+    per_file: list[PerFileResult] = []
+    parsing_failures = 0
+    other_errors = 0
+
+    for listed_file in confirmation.approved_files():
+        try:
+            content = _revalidate_and_read(listed_file, discovery_root)
+            result = transformer.transform_source(
+                content.text, listed_file.relative_path
+            )
+        except Exception as exc:
+            reason = _describe_error(exc)
+            errors.append((listed_file.path, reason))
+            if isinstance(exc, SyntaxError):
+                parsing_failures += 1
+                error_type = "parsing"
+            elif isinstance(exc, UnicodeDecodeError):
+                other_errors += 1
+                error_type = "read"
+            else:
+                other_errors += 1
+                error_type = "analysis_error"
+            per_file.append(
+                PerFileResult(
+                    relative_path=listed_file.relative_path,
+                    error=reason,
+                    error_type=error_type,
+                )
+            )
+            continue
+
+        results.append(result)
+        per_file.append(
+            PerFileResult(
+                relative_path=listed_file.relative_path,
+                result=result,
+            )
+        )
+
+    # Aggregate metrics
+    total_proposals = sum(len(r.proposals) for r in results)
+    total_safe = sum(len(r.safe_proposals) for r in results)
+    total_blocked = sum(len(r.blocked_proposals) for r in results)
+    total_policy_blocked = sum(
+        1 for r in results for p in r.proposals if p.policy_reason
+    )
+
+    run_result = AnalysisRunResult(
+        results=results,
+        errors=errors,
+        parsing_failures=parsing_failures,
+        other_errors=other_errors,
+        total_proposals=total_proposals,
+        total_safe=total_safe,
+        total_blocked=total_blocked,
+        total_policy_blocked=total_policy_blocked,
+    )
+    # Attach per_file for ordered access
+    run_result._per_file = per_file
+    return run_result
+
+
+def _print_analysis_summary(
+    run_result: AnalysisRunResult,
+    project_name: str,
+    discovery_complete: bool,
+    incomplete_acknowledged: bool,
+) -> None:
+    """Print the aggregate analysis summary."""
+    safe_print("\n" + "=" * 60)
+    safe_print("Kimiko Analysis Summary")
+    safe_print("=" * 60)
+    safe_print(f"Project: {project_name}")
+    safe_print(f"Selected files: {run_result.selected_files}")
+    safe_print(f"Successfully analyzed: {run_result.successfully_analyzed}")
+    safe_print(f"Parsing failures: {run_result.parsing_failures}")
+    safe_print(f"Other analysis errors: {run_result.other_errors}")
+    safe_print("")
+    safe_print(f"Total proposed transformations: {run_result.total_proposals}")
+    safe_print(f"Safe and verified proposals: {run_result.total_safe}")
+    safe_print(f"Blocked/unverified proposals: {run_result.total_blocked}")
+    if run_result.total_policy_blocked:
+        safe_print(f"Policy-blocked proposals: {run_result.total_policy_blocked}")
+    safe_print("=" * 60)
+
+    if not discovery_complete:
+        safe_print(
+            "NOTE: Discovery was incomplete (acknowledged); "
+            "some project paths could not be inspected."
+        )
+        safe_print("=" * 60)
+
+
+def _print_per_file_reports(
+    run_result: AnalysisRunResult,
+    show_diff: bool = True,
+    show_blocked: bool = True,
+    color: bool = False,
+) -> None:
+    """Print individual file analysis reports."""
+    preview = PreviewGenerator()
+    for result in run_result.results:
+        safe_print(f"\n--- {result.file_path} ---")
+        report = preview.format_analysis_report(
+            result,
+            show_diff=show_diff,
+            show_blocked=show_blocked,
+            color=color,
+        )
+        safe_print(report)
+
+    # Print errors for files that failed analysis
+    for file_path, reason in run_result.errors:
+        safe_print(f"\n--- {file_path} ---")
+        safe_print(f"Analysis failed: {reason}")
+
+
+def _build_json_analysis_report(
+    run_result: AnalysisRunResult,
+    project_name: str,
+    discovery_complete: bool,
+    incomplete_acknowledged: bool,
+    selected_relative_paths: tuple[str, ...],
+) -> str:
+    """Build a JSON report for the analysis run.
+
+    The 'files' array contains JSON objects (dicts) with keys:
+    - file_path: str
+    - has_changes: bool (successful files)
+    - summary: dict (successful files)
+    - proposals: list (successful files)
+    - unified_diff: str (successful files)
+    - error: str (failed files)
+    - error_type: str (failed files)
+    """
+    preview = PreviewGenerator()
+
+    file_reports = []
+    for pf in run_result.per_file:
+        if pf.result is not None:
+            json_str = preview.format_json_report(pf.result)
+            file_reports.append(json.loads(json_str))
+        else:
+            file_reports.append(
+                {
+                    "file_path": pf.relative_path,
+                    "error": pf.error,
+                    "error_type": pf.error_type or "analysis_error",
+                }
+            )
+
+    summary = {
+        "project": project_name,
+        "discovery_complete": discovery_complete,
+        "incomplete_acknowledged": incomplete_acknowledged,
+        "selected_files": list(selected_relative_paths),
+        "selected_count": run_result.selected_files,
+        "successfully_analyzed": run_result.successfully_analyzed,
+        "parsing_failures": run_result.parsing_failures,
+        "other_analysis_errors": run_result.other_errors,
+        "total_proposed_transformations": run_result.total_proposals,
+        "safe_and_verified": run_result.total_safe,
+        "blocked_unverified": run_result.total_blocked,
+        "policy_blocked": run_result.total_policy_blocked,
+        "read_only": True,
+        "files": file_reports,
+    }
+
+    return json.dumps(summary, indent=2)
+
+
+def _build_interactive_json_response(
+    *,
+    status: str,
+    analysis_started: bool,
+    analysis_completed: bool,
+    project_name: str = "",
+    discovery_complete: bool = True,
+    incomplete_acknowledged: bool = False,
+    selected_files: list[str] | None = None,
+    files: list[dict[str, Any]] | None = None,
+    error_message: str | None = None,
+) -> str:
+    """Build a JSON response for interactive mode terminal outcomes."""
+    response = {
+        "status": status,
+        "analysis_started": analysis_started,
+        "analysis_completed": analysis_completed,
+    }
+    if project_name:
+        response["project"] = project_name
+    if discovery_complete is not None:
+        response["discovery_complete"] = discovery_complete
+    if incomplete_acknowledged:
+        response["incomplete_acknowledged"] = incomplete_acknowledged
+    if selected_files is not None:
+        response["selected_files"] = selected_files
+    if files is not None:
+        response["files"] = files
+    if error_message is not None:
+        response["error"] = error_message
+    return json.dumps(response, indent=2)
+
+
+def _output_json_response(json_str: str, exit_code: int = 0) -> int:
+    """Output a JSON response to stdout and return exit code.
+
+    In JSON mode, stdout is reserved for the JSON document only.
+    """
+    print(json_str)
+    return exit_code
 
 
 def _proposal_block_reason(proposal: OptimizationProposal) -> str:
@@ -181,11 +653,510 @@ def _check_json_payload(
     return _json_error_report("<scan>", "No report produced")
 
 
+_MAX_SELECTION_ATTEMPTS = 3
+_MAX_CONFIRMATION_ATTEMPTS = 3
+
+
+def _read_user_input() -> str:
+    """Read one line from the terminal.
+
+    Kept as a module-level seam so interactive tests can supply responses
+    without replacing ``sys.stdin`` or the built-in ``input`` function.
+    """
+    return input()
+
+
+def _read_response(prompt: str) -> str | None:
+    """Display a prompt and return one response, failing closed on input errors."""
+    safe_print(prompt, end="", flush=True)
+    try:
+        return _read_user_input()
+    except EOFError:
+        safe_print("\nInput closed before a response was provided.")
+        return None
+    except KeyboardInterrupt:
+        safe_print("\nCancelled.")
+        return None
+    except (OSError, RuntimeError, ValueError) as exc:
+        print_error(f"Error: Terminal input is unavailable: {_describe_error(exc)}")
+        return None
+
+
+def _current_project_listing() -> ProjectListing | None:
+    """Discover the current directory and build its read-only listing.
+
+    The current working directory is the project boundary.  No parent-directory
+    search is performed.  Discovery is invoked exactly once per command.
+    """
+    try:
+        root = Path.cwd()
+    except OSError as exc:
+        print_error(f"Error: Cannot determine the current project: {_describe_error(exc)}")
+        return None
+
+    try:
+        discovery = discover_python_files(root)
+        return build_listing(discovery)
+    except Exception as exc:  # noqa: BLE001 - interactive startup must fail closed
+        print_error(f"Error: Project discovery failed: {_describe_error(exc)}")
+        return None
+
+
+def _print_incomplete_warning(listing: ProjectListing) -> None:
+    """Display a prominent, relative-path-only incomplete discovery warning."""
+    safe_print("\n" + "!" * 60)
+    safe_print("WARNING: Discovery was incomplete.")
+    safe_print(
+        f"{len(listing.skipped)} unsafe path(s) skipped; "
+        f"{len(listing.errors)} discovery error(s)."
+    )
+    safe_print("Some project paths could not be inspected.")
+    safe_print("The discovered file list may not represent the entire project.")
+    safe_print("!" * 60)
+
+
+def _print_selected_files(selection: SelectionResult) -> None:
+    """Display the resolved selection using relative paths and identifiers."""
+    safe_print(f"\nResolved selection: {len(selection.files)} file(s)")
+    for listed_file in selection.files:
+        safe_print(f"  [{listed_file.identifier}] {listed_file.relative_path}")
+
+
+def _prompt_selection(listing: ProjectListing) -> SelectionResult | None:
+    """Prompt for a valid, non-empty selection with a bounded retry count."""
+    safe_print("\nSelect files or folders to include in this project review.")
+    safe_print(
+        "Examples: 1, 3, src, folder:src/services, file:src/app.py, "
+        "all, 1,3,5, src,tests"
+    )
+
+    for attempt in range(_MAX_SELECTION_ATTEMPTS):
+        response = _read_response("Selection: ")
+        if response is None:
+            return None
+
+        selection = select_files(listing, response)
+        if selection.ok and not selection.is_empty:
+            return selection
+
+        if selection.ok and selection.is_empty:
+            safe_print("\nSelection is empty. Enter at least one file or folder.")
+        else:
+            safe_print("\nSelection is invalid. Correct the following and try again:")
+            for issue in selection.issues:
+                safe_print(f"  - {issue.message}")
+
+        if attempt + 1 < _MAX_SELECTION_ATTEMPTS:
+            safe_print("Please try again.")
+
+    print_error("Error: No valid selection was provided; no selection was confirmed.")
+    return None
+
+
+def _prompt_incomplete_acknowledgment() -> bool:
+    """Require a separate explicit acknowledgment for incomplete discovery."""
+    safe_print("\nAcknowledgment required for incomplete discovery.")
+    safe_print(
+        "Type 'y' or 'yes' only if you understand that some project paths "
+        "could not be inspected and the discovered listing may not represent "
+        "the entire project."
+    )
+    response = _read_response("Acknowledge incomplete discovery? [y/N]: ")
+    if response is None:
+        return False
+    if response.strip().casefold() in {"y", "yes"}:
+        safe_print("Incomplete discovery acknowledged.")
+        return True
+
+    safe_print(
+        "\nIncomplete discovery was not acknowledged; no selection was confirmed."
+    )
+    return False
+
+
+def _print_confirmation_review(
+    listing: ProjectListing,
+    selection: SelectionResult,
+    incomplete_discovery_acknowledged: bool,
+) -> None:
+    """Display the complete confirmation context before asking for approval."""
+    safe_print("\n" + "-" * 60)
+    safe_print("Confirmation review")
+    safe_print(f"Project: {listing.project_name}")
+    safe_print(f"Selected files: {len(selection.files)}")
+    safe_print("Selected paths:")
+    for listed_file in selection.files:
+        safe_print(f"  {listed_file.relative_path}")
+    if listing.complete:
+        safe_print("Discovery: Complete")
+    else:
+        safe_print("Discovery: INCOMPLETE")
+        safe_print(
+            "Incomplete discovery acknowledged: "
+            f"{'yes' if incomplete_discovery_acknowledged else 'no'}"
+        )
+    safe_print("-" * 60)
+
+
+def _print_confirmed_selection(result: ConfirmationResult) -> None:
+    """Display the final confirmed snapshot without exposing absolute paths."""
+    safe_print("\n" + "=" * 60)
+    safe_print("Selection confirmed.")
+    safe_print("=" * 60)
+    safe_print(f"Project: {result.project_name}")
+    safe_print(f"Selected files: {result.selected_count}")
+    safe_print(
+        "Discovery: "
+        + ("Complete" if result.discovery_complete else "INCOMPLETE (acknowledged)")
+    )
+    if not result.discovery_complete:
+        safe_print(
+            "WARNING: Some project paths could not be inspected. The selected "
+            "files may not represent the entire project."
+        )
+    safe_print("\nSelected paths:")
+    for relative_path in result.selected_relative_paths:
+        safe_print(f"  {relative_path}")
+    safe_print("\nKimiko has recorded your selection.")
+    safe_print("This approval applies to this run only.")
+    safe_print("Starting static analysis...")
+
+
+def _request_final_confirmation(
+    listing: ProjectListing,
+    selection: SelectionResult,
+    incomplete_discovery_acknowledged: bool,
+) -> tuple[int, ConfirmationResult | None]:
+    """Ask for and evaluate explicit confirmation with bounded retries.
+
+    Returns:
+        (exit_code, confirmation_result)
+        - exit_code: 0 on confirmation or decline, 1 on error/retry exhaustion
+        - confirmation_result: The ConfirmationResult if confirmed, None otherwise
+    """
+    _print_confirmation_review(
+        listing,
+        selection,
+        incomplete_discovery_acknowledged,
+    )
+
+    for attempt in range(_MAX_CONFIRMATION_ATTEMPTS):
+        response = _read_response("Proceed with this selection? [y/N]: ")
+        if response is None:
+            return 1, None
+
+        result = evaluate_confirmation(
+            listing,
+            selection,
+            response,
+            incomplete_discovery_acknowledged=incomplete_discovery_acknowledged,
+        )
+
+        if result.status is ConfirmationStatus.CONFIRMED:
+            _print_confirmed_selection(result)
+            return 0, result
+        if result.status is ConfirmationStatus.DECLINED:
+            safe_print("\nSelection not confirmed. No files were analyzed or changed.")
+            return 0, None
+        if result.status in (
+            ConfirmationStatus.AWAITING_CONFIRMATION,
+            ConfirmationStatus.INVALID_RESPONSE,
+        ):
+            safe_print(f"\n{result.explanation}")
+            if attempt + 1 < _MAX_CONFIRMATION_ATTEMPTS:
+                safe_print(
+                    "Please answer 'y' or 'yes' to confirm, or 'n' or 'no' to decline."
+                )
+            continue
+
+        print_error(f"Error: {result.explanation}")
+        return 1, None
+
+    print_error(
+        "Error: No valid confirmation response was received; "
+        "selection was not confirmed."
+    )
+    return 1, None
+
+
+def cmd_interactive(args: argparse.Namespace) -> int:
+    """Bare ``kimiko`` command: discover, select, confirm, and analyze a file set."""
+    json_mode = bool(args.json)
+    if json_mode:
+        _set_json_mode(True)
+
+    # Track state for KeyboardInterrupt handling in JSON mode
+    listing: ProjectListing | None = None
+    confirmation: ConfirmationResult | None = None
+
+    try:
+        listing = _current_project_listing()
+        if listing is None:
+            if json_mode:
+                return _output_json_response(
+                    _build_interactive_json_response(
+                        status="error",
+                        analysis_started=False,
+                        analysis_completed=False,
+                        error_message="Project discovery failed",
+                    ),
+                    exit_code=1,
+                )
+            return 1
+
+        safe_print(render_listing(listing), end="")
+        if not listing.complete:
+            _print_incomplete_warning(listing)
+
+        if listing.total_files == 0:
+            if listing.complete:
+                if json_mode:
+                    return _output_json_response(
+                        _build_interactive_json_response(
+                            status="success",
+                            analysis_started=False,
+                            analysis_completed=False,
+                            project_name=listing.project_name,
+                            discovery_complete=True,
+                            selected_files=[],
+                            files=[],
+                        ),
+                        exit_code=0,
+                    )
+                safe_print("\nNo Python files were found in the current project.")
+                safe_print("Nothing to select; no analysis was started.")
+                return 0
+            if json_mode:
+                return _output_json_response(
+                    _build_interactive_json_response(
+                        status="error",
+                        analysis_started=False,
+                        analysis_completed=False,
+                        project_name=listing.project_name,
+                        discovery_complete=False,
+                        error_message="Discovery incomplete and no Python files discovered",
+                    ),
+                    exit_code=1,
+                )
+            print_error(
+                "Error: Discovery was incomplete and no Python files were discovered; "
+                "no selection can be made."
+            )
+            return 1
+
+        selection = _prompt_selection(listing)
+        if selection is None:
+            if json_mode:
+                return _output_json_response(
+                    _build_interactive_json_response(
+                        status="error",
+                        analysis_started=False,
+                        analysis_completed=False,
+                        project_name=listing.project_name,
+                        discovery_complete=listing.complete,
+                        error_message=(
+                            "No valid selection was provided; "
+                            "no selection was confirmed."
+                        ),
+                    ),
+                    exit_code=1,
+                )
+            return 1
+
+        _print_selected_files(selection)
+
+        incomplete_discovery_acknowledged = False
+        if not listing.complete:
+            if not _prompt_incomplete_acknowledgment():
+                if json_mode:
+                    return _output_json_response(
+                        _build_interactive_json_response(
+                            status="error",
+                            analysis_started=False,
+                            analysis_completed=False,
+                            project_name=listing.project_name,
+                            discovery_complete=False,
+                            incomplete_acknowledged=False,
+                            error_message="Incomplete discovery was not acknowledged",
+                        ),
+                        exit_code=1,
+                    )
+                return 1
+            incomplete_discovery_acknowledged = True
+
+        exit_code, confirmation = _request_final_confirmation(
+            listing,
+            selection,
+            incomplete_discovery_acknowledged,
+        )
+
+        # If confirmation was declined or failed, return the exit code
+        if confirmation is None:
+            if json_mode:
+                if exit_code == 0:
+                    # Declined confirmation
+                    return _output_json_response(
+                        _build_interactive_json_response(
+                            status="declined",
+                            analysis_started=False,
+                            analysis_completed=False,
+                            project_name=listing.project_name,
+                            discovery_complete=listing.complete,
+                            incomplete_acknowledged=incomplete_discovery_acknowledged,
+                            selected_files=list(selection.relative_paths),
+                            files=[],
+                        ),
+                        exit_code=0,
+                    )
+                # Error during confirmation
+                return _output_json_response(
+                    _build_interactive_json_response(
+                        status="error",
+                        analysis_started=False,
+                        analysis_completed=False,
+                        project_name=listing.project_name,
+                        discovery_complete=listing.complete,
+                        incomplete_acknowledged=incomplete_discovery_acknowledged,
+                        error_message="Confirmation failed",
+                    ),
+                    exit_code=1,
+                )
+            return exit_code
+
+        # Build policy from CLI args (supports --enable-rule)
+        policy = _build_policy(args)
+        if policy is None:
+            if json_mode:
+                return _output_json_response(
+                    _build_interactive_json_response(
+                        status="error",
+                        analysis_started=False,
+                        analysis_completed=False,
+                        project_name=confirmation.project_name,
+                        discovery_complete=confirmation.discovery_complete,
+                        incomplete_acknowledged=confirmation.incomplete_discovery_acknowledged,
+                        error_message="Invalid policy configuration",
+                    ),
+                    exit_code=1,
+                )
+            return 1
+
+        # Run static analysis on confirmed selection
+        try:
+            run_result = _analyze_confirmed_selection(
+                confirmation, policy, listing.root
+            )
+        except Exception as exc:
+            if json_mode:
+                return _output_json_response(
+                    _build_interactive_json_response(
+                        status="error",
+                        analysis_started=True,
+                        analysis_completed=False,
+                        project_name=confirmation.project_name,
+                        discovery_complete=confirmation.discovery_complete,
+                        incomplete_acknowledged=confirmation.incomplete_discovery_acknowledged,
+                        error_message=f"Analysis failed: {_describe_error(exc)}",
+                    ),
+                    exit_code=1,
+                )
+            print_error(f"Error: Analysis failed: {_describe_error(exc)}")
+            return 1
+
+        # Output results
+        if json_mode:
+            json_report = _build_json_analysis_report(
+                run_result,
+                confirmation.project_name,
+                confirmation.discovery_complete,
+                confirmation.incomplete_discovery_acknowledged,
+                confirmation.selected_relative_paths,
+            )
+            # Parse and wrap with status fields
+            import json as _json
+            data = _json.loads(json_report)
+            data["status"] = "success"
+            data["analysis_started"] = True
+            data["analysis_completed"] = True
+            json_output = _json.dumps(data, indent=2)
+            return _output_json_response(json_output, exit_code=1 if run_result.errors else 0)
+        else:
+            _print_analysis_summary(
+                run_result,
+                confirmation.project_name,
+                confirmation.discovery_complete,
+                confirmation.incomplete_discovery_acknowledged,
+            )
+            _print_per_file_reports(
+                run_result,
+                show_diff=not args.no_diff,
+                show_blocked=not args.no_blocked,
+                color=args.color,
+            )
+            safe_print("\nNo files were modified.")
+
+        # Non-zero exit if any analysis errors occurred
+        return 1 if run_result.errors else 0
+    except KeyboardInterrupt:
+        if json_mode:
+            if confirmation is not None:
+                project_name = confirmation.project_name
+                discovery_complete = confirmation.discovery_complete
+                incomplete_acknowledged = confirmation.incomplete_discovery_acknowledged
+            elif listing is not None:
+                project_name = listing.project_name
+                discovery_complete = listing.complete
+                incomplete_acknowledged = False
+            else:
+                project_name = ""
+                discovery_complete = True
+                incomplete_acknowledged = False
+            return _output_json_response(
+                _build_interactive_json_response(
+                    status="error",
+                    analysis_started=True,
+                    analysis_completed=False,
+                    project_name=project_name,
+                    discovery_complete=discovery_complete,
+                    incomplete_acknowledged=incomplete_acknowledged,
+                    error_message="Analysis cancelled by user",
+                ),
+                exit_code=130,
+            )
+        # In non-JSON mode, print to stderr and return 130
+        print_error("\nCancelled.")
+        return 130
+    finally:
+        if json_mode:
+            _set_json_mode(False)
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    """Discovery-only command: list the current project and exit."""
+    del args
+    listing = _current_project_listing()
+    if listing is None:
+        return 1
+
+    safe_print(render_listing(listing), end="")
+
+    if not listing.complete:
+        print_error(
+            "Error: Discovery was incomplete; the listing may not represent "
+            "the entire project."
+        )
+        return 1
+
+    if listing.total_files == 0:
+        safe_print("\nNo Python files were found in the current project.")
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     """Check command: analyze and report without modifying."""
     path = Path(args.path)
     json_mode = bool(args.json)
-    if not path.exists():
+    if _path_is_missing(path):
         message = f"Error: Path not found: {path}"
         print_error(message)
         if json_mode:
@@ -195,7 +1166,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     is_directory = False
     try:
         is_directory = path.is_dir()
-        files = collect_python_files(path)
+        discovery = discover_python_path(path)
     except Exception as exc:  # noqa: BLE001 - JSON output must remain parseable
         reason = _describe_error(exc)
         print_error(f"Error: Failed to scan {path}: {reason}")
@@ -205,7 +1176,18 @@ def cmd_check(args: argparse.Namespace) -> int:
             else:
                 safe_print(_json_error_report(path, reason))
         return 1
+    _report_discovery(discovery)
+    files = list(discovery.files)
+    discovery_errors = _discovery_error_entries(discovery)
+    discovery_json_issues = [
+        *_discovery_json_errors(discovery),
+        *_discovery_json_skips(discovery),
+    ]
     if not files:
+        if discovery.errors or discovery.skipped:
+            if json_mode:
+                safe_print(_check_json_payload(is_directory, discovery_json_issues))
+            return 1
         message = "No Python files found."
         print_error(message)
         if json_mode:
@@ -227,15 +1209,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     transformer = CodeTransformer(policy=policy)
     preview = PreviewGenerator()
 
-    errors: list[tuple[Path, str]] = []
+    errors: list[tuple[Path, str]] = list(discovery_errors)
+    errors.extend(_discovery_skip_entries(discovery))
     total_safe = 0
     total_blocked = 0
     total_policy_blocked = 0
-    json_reports: list[str] = []
+    json_reports: list[str] = list(discovery_json_issues)
 
     for file_path in files:
         if not json_mode:
-            print_file_header(_display_name(file_path, path))
+            print_file_header(_display_name(file_path, discovery.root))
         try:
             content = read_text_file(file_path)
             result = transformer.transform_source(content.text, str(file_path))
@@ -298,13 +1281,18 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_diff(args: argparse.Namespace) -> int:
     """Diff command: show unified diffs for safe optimizations."""
     path = Path(args.path)
-    if not path.exists():
+    if _path_is_missing(path):
         print_error(f"Error: Path not found: {path}")
         return 1
 
     is_directory = path.is_dir()
-    files = collect_python_files(path)
+    discovery = discover_python_path(path)
+    _report_discovery(discovery)
+    files = list(discovery.files)
+    discovery_errors = _discovery_error_entries(discovery)
     if not files:
+        if discovery.errors:
+            return 1
         print_error("No Python files found.")
         return 1
 
@@ -314,14 +1302,15 @@ def cmd_diff(args: argparse.Namespace) -> int:
     transformer = CodeTransformer(policy=policy)
     preview = PreviewGenerator()
 
-    errors: list[tuple[Path, str]] = []
+    errors: list[tuple[Path, str]] = list(discovery_errors)
+    errors.extend(_discovery_skip_entries(discovery))
     any_diffs = False
     total_safe = 0
     total_blocked = 0
     total_policy_blocked = 0
 
     for file_path in files:
-        print_file_header(_display_name(file_path, path))
+        print_file_header(_display_name(file_path, discovery.root))
         try:
             content = read_text_file(file_path)
             result = transformer.transform_source(content.text, str(file_path))
@@ -396,12 +1385,19 @@ def _policy_application_errors(
 def cmd_apply(args: argparse.Namespace) -> int:
     """Apply command: write verified optimizations to disk atomically."""
     path = Path(args.path)
-    if not path.exists():
+    if _path_is_missing(path):
         print_error(f"Error: Path not found: {path}")
         return 1
 
     is_directory = path.is_dir()
-    files = collect_python_files(path)
+    discovery = discover_python_path(path)
+    _report_discovery(discovery)
+    files = list(discovery.files)
+    if discovery.errors or discovery.skipped:
+        print_error(
+            "Error: Refusing to apply because discovery did not complete safely."
+        )
+        return 1
     if not files:
         print_error("No Python files found.")
         return 1
@@ -418,7 +1414,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     total_policy_blocked = 0
 
     for file_path in files:
-        print_file_header(_display_name(file_path, path))
+        print_file_header(_display_name(file_path, discovery.root))
         if file_path.is_symlink():
             reason = "Refusing to apply to a symlinked file"
             print_error(f"Warning: {reason}: {file_path}")
@@ -582,8 +1578,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
+    # Global options for bare interactive command
+    parser.add_argument(
+        "--json", action="store_true", help="Output JSON report (interactive mode)"
+    )
+    parser.add_argument(
+        "--no-blocked", action="store_true", help="Hide blocked/unverified proposals"
+    )
+    parser.add_argument(
+        "--no-diff", action="store_true", help="Hide unified diff"
+    )
+    parser.add_argument(
+        "--color", action="store_true", help="Enable ANSI color output"
+    )
+    parser.add_argument(
+        "--enable-rule",
+        action="append",
+        default=[],
+        choices=[rule.value for rule in RuleID],
+        metavar="RULE",
+        help=(
+            "Explicitly enable an experimental rule (repeatable). Quarantined "
+            "rules are rejected."
+        ),
+    )
 
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command")
+
+    scan_parser = subparsers.add_parser(
+        "scan",
+        help="Discover and display Python files in the current project (no analysis)",
+    )
+    scan_parser.set_defaults(func=cmd_scan)
 
     check_parser = subparsers.add_parser(
         "check", help="Analyze file(s) and report optimizations (no modifications)"
@@ -666,14 +1692,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rules_parser.set_defaults(func=cmd_rules)
 
+    parser.set_defaults(func=cmd_interactive)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Main CLI entry point."""
     parser = build_parser()
-    args = parser.parse_args(argv)
-    result = args.func(args)
+    try:
+        args = parser.parse_args(argv)
+        result = args.func(args)
+    except KeyboardInterrupt:
+        print_error("Cancelled.")
+        return 130
     return result if isinstance(result, int) else 1
 
 
