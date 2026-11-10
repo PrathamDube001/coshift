@@ -32,9 +32,10 @@ Residual limitations:
   reopens and identity-checks the expected parent path immediately before the
   final rename and fails closed when the directory is no longer reachable there.
   A move that happens after that final check remains possible.  Callers must
-  therefore treat the trusted root and its ancestry as not attacker-writable or
-  attacker-renamable for the duration of the write.  ``dir_fd`` alone is not a
-  claim of race-free containment.
+  therefore treat the trusted root, every directory on the destination path, and
+  the root's ancestry as not attacker-writable or attacker-renamable for the
+  duration of the write.  Protecting only the trusted root and its ancestors is
+  not sufficient.  ``dir_fd`` alone is not a claim of race-free containment.
 """
 
 from __future__ import annotations
@@ -133,12 +134,14 @@ def write_atomic_text(
     ``expected_text``, when supplied, is compared byte-for-byte with the current
     destination before any temporary file is created.  This closes the gap
     between the caller's reviewed read and the write, except for the documented
-    concurrent-content race immediately before the final atomic rename.
+    concurrent-content lost-update race that begins after the expected-content
+    comparison and continues until the atomic replacement completes.
 
-    Containment assumes the trusted root and its ancestry are not writable or
-    renamable by a hostile process during the write.  On POSIX the parent path is
-    re-verified immediately before replacement, but a move after that check is
-    not prevented by ``dir_fd`` alone.
+    Containment assumes the trusted root, every directory on the destination
+    path, and the root's ancestry are not writable or renamable by a hostile
+    process during the write.  On POSIX the parent path is re-verified
+    immediately before replacement, but a move after that check is not prevented
+    by ``dir_fd`` alone.
     """
     root = _absolute_lexical(trusted_root, "trusted root")
     destination = _absolute_lexical(path, "destination")
@@ -182,6 +185,74 @@ def write_atomic_text(
         return
     raise OSError(
         "Secure atomic replacement is unavailable on this platform; refusing to write"
+    )
+
+
+def ensure_directory(path: Path, *, trusted_root: Path) -> None:
+    """Create ``path`` and its parents inside ``trusted_root`` safely.
+
+    Every component is opened or created without following symlinks, junctions,
+    or other reparse points.  Existing non-directory entries and unsafe links
+    fail closed.  The trusted root itself must already exist.
+    """
+    root = _absolute_lexical(trusted_root, "trusted root")
+    destination = _absolute_lexical(path, "directory")
+    relative = _trusted_relative(root, destination)
+    if os.name == "nt":
+        _get_windows_writer().ensure_directory(root, relative)
+        return
+    if os.name == "posix":
+        _ensure_posix_directory(root, relative)
+        return
+    raise OSError(
+        "Secure directory creation is unavailable on this platform; "
+        "refusing to create"
+    )
+
+
+def create_new_text_file(
+    path: Path,
+    text: str,
+    metadata: FileContent | None = None,
+    *,
+    trusted_root: Path,
+    mode: int = 0o600,
+) -> None:
+    """Create a new UTF-8 text file without replacing an existing entry.
+
+    The final component is reserved with an exclusive-create operation, so an
+    existing file, symlink, junction, or reparse point is never replaced.  A
+    collision raises :class:`FileExistsError`.  The file is written and fsynced
+    before this function returns; a failure removes the newly created file on a
+    best-effort basis.
+    """
+    root = _absolute_lexical(trusted_root, "trusted root")
+    destination = _absolute_lexical(path, "destination")
+    if destination.is_symlink():
+        raise OSError(f"Refusing to create through symlink: {destination}")
+    relative = _trusted_relative(root, destination)
+    encoded = _encode_text(text, metadata)
+    if os.name == "nt":
+        _get_windows_writer().write_new(
+            root=root,
+            destination=destination,
+            relative=relative,
+            encoded=encoded,
+            mode=mode,
+        )
+        return
+    if os.name == "posix":
+        _write_new_posix(
+            root=root,
+            destination=destination,
+            relative=relative,
+            encoded=encoded,
+            mode=mode,
+        )
+        return
+    raise OSError(
+        "Secure exclusive file creation is unavailable on this platform; "
+        "refusing to create"
     )
 
 
@@ -461,6 +532,156 @@ def _write_posix(
         if temporary_name is not None:
             try:
                 os.unlink(temporary_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        for fd in reversed(handles):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _ensure_posix_directory(root: Path, relative: Path) -> None:
+    """Create a descriptor-relative directory chain without following links."""
+    required = (os.open, os.mkdir)
+    if not all(function in os.supports_dir_fd for function in required):
+        raise OSError(
+            "Descriptor-relative directory operations are unavailable; "
+            "refusing to create"
+        )
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    if o_nofollow is None or o_directory is None:
+        raise OSError(
+            "No-follow directory operations are unavailable; refusing to create"
+        )
+
+    directory_flags = (
+        os.O_RDONLY | int(o_directory) | int(o_nofollow) | int(o_cloexec)
+    )
+    handles: list[int] = []
+    try:
+        anchor_fd = os.open(os.fspath(root.anchor), directory_flags)
+        handles.append(anchor_fd)
+        current_fd = anchor_fd
+        for part in root.parts[1:]:
+            current_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            handles.append(current_fd)
+        for part in relative.parts:
+            try:
+                next_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            handles.append(next_fd)
+            current_fd = next_fd
+    finally:
+        for fd in reversed(handles):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _write_new_posix(
+    *,
+    root: Path,
+    destination: Path,
+    relative: Path,
+    encoded: bytes,
+    mode: int,
+) -> None:
+    """Create a new file using descriptor-relative POSIX operations."""
+    required = (os.open, os.stat, os.unlink)
+    if not all(function in os.supports_dir_fd for function in required):
+        raise OSError(
+            "Descriptor-relative filesystem operations are unavailable; "
+            "refusing to create"
+        )
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    if o_nofollow is None or o_directory is None:
+        raise OSError(
+            "No-follow directory operations are unavailable; refusing to create"
+        )
+
+    directory_flags = (
+        os.O_RDONLY | int(o_directory) | int(o_nofollow) | int(o_cloexec)
+    )
+    create_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | int(o_nofollow)
+        | int(o_cloexec)
+    )
+
+    handles: list[int] = []
+    parent_fd = -1
+    created_fd = -1
+    created_stat: os.stat_result | None = None
+    destination_name: str | None = None
+    try:
+        anchor_fd = os.open(os.fspath(root.anchor), directory_flags)
+        handles.append(anchor_fd)
+        current_fd = anchor_fd
+        for part in root.parts[1:]:
+            current_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            handles.append(current_fd)
+        root_fd = current_fd
+
+        parent_parts = relative.parts[:-1]
+        for part in parent_parts:
+            current_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            handles.append(current_fd)
+        parent_fd = current_fd
+        destination_name = relative.parts[-1]
+
+        _verify_posix_parent(
+            root_fd, parent_parts, parent_fd, directory_flags
+        )
+        created_fd = os.open(
+            destination_name,
+            create_flags,
+            mode,
+            dir_fd=parent_fd,
+        )
+        created_stat = os.fstat(created_fd)
+        _write_all(created_fd, encoded)
+        os.fsync(created_fd)
+        try:
+            getattr(os, "fchmod")(created_fd, mode)
+        except OSError:
+            pass
+        os.close(created_fd)
+        created_fd = -1
+        created_stat = None
+    finally:
+        if created_fd != -1:
+            try:
+                os.close(created_fd)
+            except OSError:
+                pass
+        if (
+            created_stat is not None
+            and destination_name is not None
+            and parent_fd != -1
+        ):
+            try:
+                current = os.stat(
+                    destination_name,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+                if os.path.samestat(created_stat, current):
+                    os.unlink(destination_name, dir_fd=parent_fd)
             except OSError:
                 pass
         for fd in reversed(handles):
@@ -1806,6 +2027,86 @@ class _WindowsWriter:
                 except Exception:
                     pass
 
+    def write_new(
+        self,
+        *,
+        root: Path,
+        destination: Path,
+        relative: Path,
+        encoded: bytes,
+        mode: int,
+    ) -> None:
+        """Create ``destination`` exclusively and write ``encoded``."""
+        handles: list[Any] = []
+        fd = -1
+        try:
+            parent = self._open_chain(root, destination.parent, handles)
+            self._verify_final_path(parent, destination.parent)
+            name = relative.parts[-1]
+            _, object_name, attributes, io_status = self._object_attributes(
+                parent, name
+            )
+            handle = self.ffi.new("HANDLE *")
+            status = int(
+                self.ntdll.NtCreateFile(
+                    handle,
+                    self._FILE_WRITE_DATA
+                    | self._FILE_READ_ATTRIBUTES
+                    | self._FILE_WRITE_ATTRIBUTES
+                    | self._DELETE
+                    | self._SYNCHRONIZE,
+                    attributes,
+                    io_status,
+                    self.ffi.NULL,
+                    self._FILE_ATTRIBUTE_NORMAL,
+                    self._FILE_SHARE_READ,
+                    self._FILE_CREATE,
+                    self._FILE_NON_DIRECTORY_FILE
+                    | self._FILE_OPEN_REPARSE_POINT
+                    | self._FILE_SYNCHRONOUS_IO_NONALERT,
+                    self.ffi.NULL,
+                    0,
+                )
+            ) & 0xFFFFFFFF
+            if status == self._STATUS_OBJECT_NAME_COLLISION:
+                raise FileExistsError(
+                    f"Refusing to overwrite existing entry: {destination}"
+                )
+            if status != 0:
+                raise OSError(
+                    f"Cannot create file {destination}: {_ntstatus(status)}"
+                )
+            created_handle = handle[0]
+            try:
+                fd = self._fd_from_handle(created_handle, read_only=False)
+            except Exception:
+                try:
+                    self._mark_delete(created_handle)
+                except Exception:
+                    pass
+                self.kernel32.CloseHandle(created_handle)
+                raise
+            _write_all(fd, encoded)
+            os.fsync(fd)
+            self._set_mode(fd, mode)
+            os.close(fd)
+            fd = -1
+        finally:
+            if fd != -1:
+                try:
+                    self._mark_delete(self._handle_from_fd(fd))
+                except Exception:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            for handle in reversed(handles):
+                try:
+                    self.kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+
     def _open_chain(
         self, root: Path, destination_parent: Path, handles: list[Any]
     ) -> Any:
@@ -1887,6 +2188,128 @@ class _WindowsWriter:
         if status != 0:
             raise OSError(
                 f"Cannot open directory component {name}: {_ntstatus(status)}"
+            )
+        return handle[0]
+
+    def ensure_directory(self, root: Path, relative: Path) -> None:
+        """Create a directory chain relative to ``root`` without following links."""
+        handles: list[Any] = []
+        try:
+            anchor = Path(root.anchor)
+            if not os.fspath(anchor):
+                raise OSError(f"Cannot determine the filesystem root for {root}")
+            root_parts = root.parts[1:]
+            anchor_access = (
+                self._FILE_TRAVERSE
+                | self._FILE_READ_ATTRIBUTES
+                | self._SYNCHRONIZE
+            )
+            if not root_parts:
+                anchor_access |= (
+                    self._FILE_ADD_FILE | self._FILE_ADD_SUBDIRECTORY
+                )
+            anchor_handle = self.kernel32.CreateFileW(
+                os.fspath(anchor),
+                anchor_access,
+                self._FILE_SHARE_READ | self._FILE_SHARE_WRITE,
+                self.ffi.NULL,
+                self._OPEN_EXISTING,
+                self._FILE_FLAG_BACKUP_SEMANTICS
+                | self._FILE_FLAG_OPEN_REPARSE_POINT,
+                self.ffi.NULL,
+            )
+            if anchor_handle == self.invalid_handle:
+                raise OSError(
+                    self._last_error(),
+                    f"Cannot open trusted-root anchor {anchor}",
+                )
+            handles.append(anchor_handle)
+            self._check_directory(anchor_handle, anchor)
+
+            current = anchor_handle
+            for index, part in enumerate(root_parts):
+                final_root = index == len(root_parts) - 1
+                current = self._open_relative_directory(
+                    current, part, add_file=final_root
+                )
+                handles.append(current)
+                self._check_directory(
+                    current, root / Path(*root_parts[: index + 1])
+                )
+
+            for part in relative.parts:
+                current = self._ensure_relative_directory(current, part)
+                handles.append(current)
+                self._check_directory(current, part)
+        finally:
+            for handle in reversed(handles):
+                try:
+                    self.kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+
+    def _ensure_relative_directory(self, parent: Any, name: str) -> Any:
+        """Open or create a directory component relative to ``parent``."""
+        _, object_name, attributes, io_status = self._object_attributes(
+            parent, name
+        )
+        access = (
+            self._FILE_TRAVERSE
+            | self._FILE_READ_ATTRIBUTES
+            | self._FILE_ADD_FILE
+            | self._FILE_ADD_SUBDIRECTORY
+            | self._SYNCHRONIZE
+        )
+        share = self._FILE_SHARE_READ | self._FILE_SHARE_WRITE
+        options = (
+            self._FILE_DIRECTORY_FILE
+            | self._FILE_OPEN_REPARSE_POINT
+            | self._FILE_SYNCHRONOUS_IO_NONALERT
+        )
+        handle = self.ffi.new("HANDLE *")
+        status = int(
+            self.ntdll.NtOpenFile(
+                handle,
+                access,
+                attributes,
+                io_status,
+                share,
+                options,
+            )
+        ) & 0xFFFFFFFF
+        if status == self._STATUS_OBJECT_NAME_NOT_FOUND:
+            handle = self.ffi.new("HANDLE *")
+            status = int(
+                self.ntdll.NtCreateFile(
+                    handle,
+                    access,
+                    attributes,
+                    io_status,
+                    self.ffi.NULL,
+                    self._FILE_ATTRIBUTE_NORMAL,
+                    share,
+                    self._FILE_CREATE,
+                    options,
+                    self.ffi.NULL,
+                    0,
+                )
+            ) & 0xFFFFFFFF
+            if status == self._STATUS_OBJECT_NAME_COLLISION:
+                handle = self.ffi.new("HANDLE *")
+                status = int(
+                    self.ntdll.NtOpenFile(
+                        handle,
+                        access,
+                        attributes,
+                        io_status,
+                        share,
+                        options,
+                    )
+                ) & 0xFFFFFFFF
+        if status != 0:
+            raise OSError(
+                f"Cannot create directory component {name}: "
+                f"{_ntstatus(status)}"
             )
         return handle[0]
 

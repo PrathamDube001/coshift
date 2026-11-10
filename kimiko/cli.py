@@ -32,7 +32,13 @@ from kimiko.preview import PreviewGenerator
 from kimiko.rules import iter_rule_specs
 from kimiko.selection import SelectionResult, select_files
 from kimiko.transformer import CodeTransformer
-from kimiko.writer import FileContent, read_text_file, write_atomic_text
+from kimiko.writer import (
+    FileContent,
+    create_new_text_file,
+    ensure_directory,
+    read_text_file,
+    write_atomic_text,
+)
 
 # Global flag for JSON mode - when True, interactive output goes to stderr
 _JSON_MODE = False
@@ -1553,6 +1559,7 @@ class _ApplyReview:
     items: list[_ApplyReviewItem]
     errors: list[tuple[Path, str]] = field(default_factory=list)
     unchanged_paths: list[str] = field(default_factory=list)
+    applied_paths: set[Path] = field(default_factory=set)
     total_blocked: int = 0
     total_policy_blocked: int = 0
 
@@ -1730,6 +1737,77 @@ def _listed_files_for_apply(
     return tuple(listed_files)
 
 
+_BACKUP_DIRECTORY_NAME = ".kimiko"
+_BACKUP_SUBDIRECTORY_NAME = "backups"
+_MAX_BACKUP_ATTEMPTS = 1000
+
+
+def _backup_relative_path(root: Path, source: Path) -> Path:
+    """Return the source path relative to the project root, or fail closed."""
+    try:
+        relative = source.relative_to(root)
+    except ValueError:
+        relative = Path(os.path.relpath(source, root))
+    if (
+        not relative.parts
+        or relative == Path(".")
+        or any(part in ("", ".", "..") for part in relative.parts)
+    ):
+        raise OSError(
+            f"Cannot place a backup for a source outside the project root: {source}"
+        )
+    return relative
+
+
+def _backup_candidate(root: Path, relative: Path, attempt: int) -> Path:
+    """Return the numbered backup candidate for ``relative``."""
+    suffix = ".bak" if attempt == 0 else f".bak.{attempt}"
+    return (
+        root
+        / _BACKUP_DIRECTORY_NAME
+        / _BACKUP_SUBDIRECTORY_NAME
+        / relative.parent
+        / f"{relative.name}{suffix}"
+    )
+
+
+def _write_centralized_backup(
+    discovery_root: Path, source: Path, content: FileContent
+) -> Path:
+    """Create a unique backup under ``.kimiko/backups`` and return its path.
+
+    The source's project-relative path is preserved inside the backup
+    directory.  Each candidate name is reserved with an exclusive-create
+    operation, so existing backups are never replaced.  The returned path is
+    available only after the backup has been written and fsynced.
+    """
+    relative = _backup_relative_path(discovery_root, source)
+    backup_parent = (
+        discovery_root
+        / _BACKUP_DIRECTORY_NAME
+        / _BACKUP_SUBDIRECTORY_NAME
+        / relative.parent
+    )
+    ensure_directory(backup_parent, trusted_root=discovery_root)
+    for attempt in range(_MAX_BACKUP_ATTEMPTS):
+        candidate = _backup_candidate(discovery_root, relative, attempt)
+        try:
+            create_new_text_file(
+                candidate,
+                content.text,
+                content,
+                trusted_root=discovery_root,
+                mode=0o600,
+            )
+        except FileExistsError:
+            continue
+        return candidate
+    raise OSError(
+        f"Could not allocate a unique backup name for {source} "
+        f"after {_MAX_BACKUP_ATTEMPTS} attempts"
+    )
+
+
 def _execute_apply_review(
     review: _ApplyReview,
     policy: RulePolicy,
@@ -1745,7 +1823,7 @@ def _execute_apply_review(
     preview = PreviewGenerator()
 
     errors: list[tuple[Path, str]] = []
-    total_applied = 0
+    review.applied_paths.clear()
 
     for item in review.items:
         # Re-validate and re-read the file
@@ -1849,26 +1927,22 @@ def _execute_apply_review(
             if diff:
                 safe_print(diff)
             print_blocked_proposals(result.blocked_proposals)
-            total_applied += len(result.safe_proposals)
             continue
 
         if create_backup:
-            backup_path = item.listed_file.path.with_suffix(
-                item.listed_file.path.suffix + ".bak"
-            )
             try:
-                write_atomic_text(
-                    backup_path,
-                    content.text,
-                    content,
-                    trusted_root=discovery_root,
-                    expected_text=None,
+                _write_centralized_backup(
+                    discovery_root, item.listed_file.path, content
                 )
             except OSError as exc:
-                reason = f"Cannot write backup {backup_path}: {exc}"
+                reason = (
+                    f"Cannot create backup for {item.relative_path}: {exc}"
+                )
                 print_error(f"Warning: {reason}")
                 errors.append((item.listed_file.path, reason))
-                continue
+                # Stop applying: a source must never be replaced without its
+                # backup.  Remaining files are left untouched.
+                break
 
         try:
             write_atomic_text(
@@ -1884,11 +1958,11 @@ def _execute_apply_review(
             errors.append((item.listed_file.path, reason))
             continue
 
+        review.applied_paths.add(item.listed_file.path)
         safe_print(
             f"{item.relative_path}: Applied "
             f"{len(result.safe_proposals)} optimization(s)"
         )
-        total_applied += len(result.safe_proposals)
         print_blocked_proposals(result.blocked_proposals)
 
     safe_print("\nNo files were modified." if dry_run else "")
@@ -2059,11 +2133,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 dry_run=False,
             )
             errors.extend(apply_errors)
-            failed_paths = {failed_path for failed_path, _ in apply_errors}
             total_applied = sum(
                 len(item.proposals)
                 for item in review.items
-                if item.listed_file.path not in failed_paths
+                if item.listed_file.path in review.applied_paths
             )
             if errors or apply_exit_code != 0:
                 safe_print("Apply completed with errors.")

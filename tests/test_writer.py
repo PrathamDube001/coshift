@@ -12,7 +12,12 @@ from unittest.mock import patch
 import pytest
 
 import kimiko.writer as writer_module
-from kimiko.writer import read_text_file, write_atomic_text
+from kimiko.writer import (
+    create_new_text_file,
+    ensure_directory,
+    read_text_file,
+    write_atomic_text,
+)
 
 
 class TestReadTextFile:
@@ -4052,3 +4057,45 @@ class TestWindowsWriterSecurityIntegration:
         assert deleted == []
         assert path.read_bytes() == b"x = 2\n"
         assert not list(tmp_path.glob("*.kimiko.tmp"))
+
+
+class TestCreateNewTextFile:
+    def test_creates_new_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "nested" / "backup.bak"
+        path.parent.mkdir()
+
+        create_new_text_file(path, "content\n", trusted_root=tmp_path)
+
+        assert path.read_text(encoding="utf-8") == "content\n"
+
+    def test_does_not_replace_existing_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "backup.bak"
+        path.write_bytes(b"sentinel\n")
+
+        with pytest.raises(FileExistsError):
+            create_new_text_file(path, "replacement\n", trusted_root=tmp_path)
+
+        assert path.read_bytes() == b"sentinel\n"
+
+
+class TestEnsureDirectory:
+    def test_creates_nested_directories(self, tmp_path: Path) -> None:
+        target = tmp_path / ".kimiko" / "backups" / "src"
+
+        ensure_directory(target, trusted_root=tmp_path)
+
+        assert target.is_dir()
+
+    def test_rejects_symlinked_component(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        link = tmp_path / ".kimiko"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlink creation not permitted: {exc}")
+
+        with pytest.raises(OSError):
+            ensure_directory(link / "backups", trusted_root=tmp_path)
+
+        assert not (outside / "backups").exists()

@@ -41,6 +41,7 @@ DEFAULT_EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".kimiko",
     }
 )
 

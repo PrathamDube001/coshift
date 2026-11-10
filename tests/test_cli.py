@@ -212,6 +212,7 @@ class TestCLIApply:
         assert exit_code == 0
         assert file_path.read_text() == LOOP_SOURCE
         assert not (tmp_path / "sample.py.bak").exists()
+        assert not (tmp_path / ".kimiko").exists()
 
     def test_apply_dry_run_does_not_write(self, tmp_path: Path):
         file_path = tmp_path / "sample.py"

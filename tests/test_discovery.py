@@ -282,6 +282,23 @@ class TestExclusions:
         )
         assert all(issue.kind == DiscoveryIssueKind.EXCLUDED for issue in result.excluded)
 
+    def test_kimiko_backups_are_not_discovered(self, tmp_path: Path) -> None:
+        root = tmp_path / "project"
+        backups = root / ".kimiko" / "backups" / "src"
+        backups.mkdir(parents=True)
+        (backups / "models.py.bak").write_text(
+            "backup = True\n", encoding="utf-8"
+        )
+        (backups / "leak.py").write_text("leak = True\n", encoding="utf-8")
+        source = root / "src"
+        source.mkdir()
+        (source / "models.py").write_text("keep = True\n", encoding="utf-8")
+
+        result = discover_python_files(root)
+
+        assert result.files == [source / "models.py"]
+        assert any(issue.path == root / ".kimiko" for issue in result.excluded)
+
     def test_exclusion_matches_directory_names_not_path_substrings(self, tmp_path: Path) -> None:
         root = tmp_path / "project"
         root.mkdir()

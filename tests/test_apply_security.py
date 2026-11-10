@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import codecs
 import inspect
 import os
 import subprocess
@@ -1478,6 +1479,52 @@ class TestStandaloneApplyReviewIntegration:
             except OSError:
                 pass
 
+    @pytest.mark.skipif(
+        os.name != "nt", reason="Windows junction test is only applicable on Windows"
+    )
+    def test_windows_junction_destination_is_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        target = tmp_path / "target"
+        target.mkdir()
+        target_file = target / "main.py"
+        target_file.write_text(self.SOURCE, encoding="utf-8")
+        junction = tmp_path / "junction"
+        completed = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.strip() or completed.stdout.strip()
+            pytest.skip(f"Windows junction creation is unavailable: {detail}")
+
+        try:
+            self._allow_loop_to_comp(monkeypatch)
+            writes = self._forbid_writes(monkeypatch)
+            monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+            exit_code = cli.cmd_apply(self._args(junction, backup=True))
+            captured = capsys.readouterr()
+
+            assert exit_code == 1
+            assert "path is a symlink, junction, or reparse point" in captured.err
+            assert "Refusing to apply because discovery did not complete safely." in captured.err
+            assert writes == []
+            assert target_file.read_text(encoding="utf-8") == self.SOURCE
+            assert not (target / "main.py.bak").exists()
+            assert not (target / ".kimiko").exists()
+            assert sorted(target.iterdir()) == [target_file]
+        finally:
+            try:
+                junction.rmdir()
+            except OSError:
+                pass
+
     def test_reparse_point_is_rejected_with_mocked_stat(
         self,
         tmp_path: Path,
@@ -1529,7 +1576,7 @@ class TestStandaloneApplyReviewIntegration:
         assert writes == []
         assert outside.read_text(encoding="utf-8") == self.SOURCE
 
-    def test_approved_apply_with_backup_writes_original_backup(
+    def test_approved_apply_with_backup_writes_centralized_backup(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -1547,10 +1594,103 @@ class TestStandaloneApplyReviewIntegration:
         exit_code = cli.cmd_apply(self._args(file_path, backup=True))
         captured = capsys.readouterr()
 
+        backup_path = root / ".kimiko" / "backups" / "main.py.bak"
         assert exit_code == 0, captured.err
-        assert writes == [root / "main.py.bak", file_path]
-        assert (root / "main.py.bak").read_text(encoding="utf-8") == self.SOURCE
+        assert writes == [file_path]
+        assert backup_path.read_text(encoding="utf-8") == self.SOURCE
+        assert not (root / "main.py.bak").exists()
         assert file_path.read_text(encoding="utf-8") == self.TRANSFORMED
+
+    def test_backup_bytes_match_original_bom_crlf_without_final_newline(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        source = root / "main.py"
+        source.write_bytes(
+            codecs.BOM_UTF8
+            + b"result = []\r\n"
+            b"for x in items:\r\n"
+            b"    result.append(x * 2)"
+        )
+        original_bytes = source.read_bytes()
+
+        self._allow_loop_to_comp(monkeypatch)
+        monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+        exit_code = cli.cmd_apply(self._args(source, backup=True))
+        captured = capsys.readouterr()
+
+        backup_path = root / ".kimiko" / "backups" / "main.py.bak"
+        assert exit_code == 0, captured.err
+        assert backup_path.read_bytes() == original_bytes
+        assert source.read_bytes() != original_bytes
+
+    def test_backup_preserves_nested_project_relative_path(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = tmp_path / "project"
+        source = root / "src" / "database" / "models.py"
+        source.parent.mkdir(parents=True)
+        source.write_text(self.SOURCE, encoding="utf-8")
+
+        self._allow_loop_to_comp(monkeypatch)
+        monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+        exit_code = cli.cmd_apply(self._args(root, backup=True))
+        captured = capsys.readouterr()
+
+        backup_path = (
+            root / ".kimiko" / "backups" / "src" / "database" / "models.py.bak"
+        )
+        assert exit_code == 0, captured.err
+        assert backup_path.read_text(encoding="utf-8") == self.SOURCE
+        assert not (source.parent / "models.py.bak").exists()
+        assert source.read_text(encoding="utf-8") == self.TRANSFORMED
+
+    def test_repeated_backups_use_unique_names_and_preserve_existing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        file_path = root / "main.py"
+        file_path.write_text(self.SOURCE, encoding="utf-8")
+        backup_root = root / ".kimiko" / "backups"
+        backup_root.mkdir(parents=True)
+        first_backup = backup_root / "main.py.bak"
+        first_backup.write_bytes(b"pre-existing backup\n")
+
+        self._allow_loop_to_comp(monkeypatch)
+        monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+        exit_code = cli.cmd_apply(self._args(file_path, backup=True))
+        captured = capsys.readouterr()
+        assert exit_code == 0, captured.err
+        assert first_backup.read_bytes() == b"pre-existing backup\n"
+        assert (
+            backup_root / "main.py.bak.1"
+        ).read_text(encoding="utf-8") == self.SOURCE
+
+        file_path.write_text(self.SOURCE, encoding="utf-8")
+        exit_code = cli.cmd_apply(self._args(file_path, backup=True))
+        captured = capsys.readouterr()
+        assert exit_code == 0, captured.err
+        assert first_backup.read_bytes() == b"pre-existing backup\n"
+        assert (
+            backup_root / "main.py.bak.1"
+        ).read_text(encoding="utf-8") == self.SOURCE
+        assert (
+            backup_root / "main.py.bak.2"
+        ).read_text(encoding="utf-8") == self.SOURCE
 
     def test_backup_failure_prevents_destination_write(
         self,
@@ -1564,27 +1704,162 @@ class TestStandaloneApplyReviewIntegration:
         file_path.write_text(self.SOURCE, encoding="utf-8")
 
         self._allow_loop_to_comp(monkeypatch)
-        real_write = cli.write_atomic_text
-        writes: list[Path] = []
+        writes = self._forbid_writes(monkeypatch)
 
-        def fail_backup(
-            path: Path, text: str, content: FileContent, *, trusted_root, expected_text
-        ) -> None:
-            writes.append(Path(path))
-            if Path(path).suffix == ".bak":
-                raise OSError("simulated backup failure")
-            real_write(path, text, content, trusted_root=trusted_root, expected_text=expected_text)
+        def fail_backup(*args: object, **kwargs: object) -> Path:
+            del args, kwargs
+            raise OSError("simulated backup failure")
 
-        monkeypatch.setattr(cli, "write_atomic_text", fail_backup)
+        monkeypatch.setattr(cli, "_write_centralized_backup", fail_backup)
         monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
 
         exit_code = cli.cmd_apply(self._args(file_path, backup=True))
         captured = capsys.readouterr()
 
         assert exit_code == 1
-        assert "Cannot write backup" in captured.err
-        assert writes == [root / "main.py.bak"]
+        assert "Cannot create backup" in captured.err
+        assert writes == []
         assert file_path.read_text(encoding="utf-8") == self.SOURCE
+        assert not (root / ".kimiko" / "backups" / "main.py.bak").exists()
+
+    def test_backup_failure_stops_apply_before_any_source_write(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        first = root / "a.py"
+        second = root / "b.py"
+        first.write_text(self.SOURCE, encoding="utf-8")
+        second.write_text(self.SOURCE, encoding="utf-8")
+
+        self._allow_loop_to_comp(monkeypatch)
+        writes = self._forbid_writes(monkeypatch)
+
+        def fail_backup(*args: object, **kwargs: object) -> Path:
+            del args, kwargs
+            raise OSError("simulated backup failure")
+
+        monkeypatch.setattr(cli, "_write_centralized_backup", fail_backup)
+        monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+        exit_code = cli.cmd_apply(self._args(root, backup=True))
+        captured = capsys.readouterr()
+
+        assert exit_code == 1
+        assert "Cannot create backup" in captured.err
+        assert writes == []
+        assert first.read_text(encoding="utf-8") == self.SOURCE
+        assert second.read_text(encoding="utf-8") == self.SOURCE
+
+    def test_backup_failure_summary_reports_no_applied_files(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        first = root / "a.py"
+        second = root / "b.py"
+        first.write_text(self.SOURCE, encoding="utf-8")
+        second.write_text(self.SOURCE, encoding="utf-8")
+
+        self._allow_loop_to_comp(monkeypatch)
+        writes = self._forbid_writes(monkeypatch)
+
+        def fail_backup(*args: object, **kwargs: object) -> Path:
+            del args, kwargs
+            raise OSError("simulated backup failure")
+
+        monkeypatch.setattr(cli, "_write_centralized_backup", fail_backup)
+        monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+        exit_code = cli.cmd_apply(self._args(root, backup=True))
+        captured = capsys.readouterr()
+
+        assert exit_code == 1
+        assert "Total optimizations applied: 0" in captured.out
+        assert writes == []
+        assert first.read_text(encoding="utf-8") == self.SOURCE
+        assert second.read_text(encoding="utf-8") == self.SOURCE
+
+    @pytest.mark.skipif(
+        os.name != "nt", reason="Windows junction test is only applicable on Windows"
+    )
+    def test_junction_backup_directory_is_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        file_path = root / "main.py"
+        file_path.write_text(self.SOURCE, encoding="utf-8")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        junction = root / ".kimiko"
+        completed = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.strip() or completed.stdout.strip()
+            pytest.skip(f"Windows junction creation is unavailable: {detail}")
+
+        try:
+            self._allow_loop_to_comp(monkeypatch)
+            writes = self._forbid_writes(monkeypatch)
+            monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+            exit_code = cli.cmd_apply(self._args(file_path, backup=True))
+            captured = capsys.readouterr()
+
+            assert exit_code == 1
+            assert "Cannot create backup" in captured.err
+            assert writes == []
+            assert file_path.read_text(encoding="utf-8") == self.SOURCE
+            assert not (outside / "backups").exists()
+        finally:
+            try:
+                junction.rmdir()
+            except OSError:
+                pass
+
+    def test_symlinked_backup_directory_is_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = tmp_path / "project"
+        root.mkdir()
+        file_path = root / "main.py"
+        file_path.write_text(self.SOURCE, encoding="utf-8")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        try:
+            (root / ".kimiko").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlink creation not permitted: {exc}")
+
+        self._allow_loop_to_comp(monkeypatch)
+        writes = self._forbid_writes(monkeypatch)
+        monkeypatch.setattr(cli, "_read_response", lambda prompt: "y")
+
+        exit_code = cli.cmd_apply(self._args(file_path, backup=True))
+        captured = capsys.readouterr()
+
+        assert exit_code == 1
+        assert "Cannot create backup" in captured.err
+        assert writes == []
+        assert file_path.read_text(encoding="utf-8") == self.SOURCE
+        assert not (outside / "backups").exists()
 
     def test_dry_run_displays_review_without_prompt_or_write(
         self,
