@@ -43,9 +43,10 @@ import codecs
 import os
 import secrets
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 @dataclass(frozen=True)
@@ -444,7 +445,7 @@ def _write_posix(
         # The destination is installed; never unlink it from cleanup.
         temporary_name = None
         try:
-            os.fchmod(temporary_fd, final_mode)  # type: ignore[attr-defined]
+            getattr(os, "fchmod")(temporary_fd, final_mode)
         except OSError:
             pass
         os.close(temporary_fd)
@@ -2175,12 +2176,22 @@ class _WindowsWriter:
 
         flags = os.O_RDONLY if read_only else os.O_WRONLY
         flags |= getattr(os, "O_BINARY", 0)
-        return msvcrt.open_osfhandle(int(self.ffi.cast("intptr_t", handle)), flags)
+        open_osfhandle = cast(
+            Callable[[int, int], int],
+            getattr(msvcrt, "open_osfhandle"),
+        )
+        return int(
+            open_osfhandle(int(self.ffi.cast("intptr_t", handle)), flags)
+        )
 
     def _handle_from_fd(self, fd: int) -> Any:
         import msvcrt
 
-        return self.ffi.cast("HANDLE", msvcrt.get_osfhandle(fd))
+        get_osfhandle = cast(
+            Callable[[int], int],
+            getattr(msvcrt, "get_osfhandle"),
+        )
+        return self.ffi.cast("HANDLE", get_osfhandle(fd))
 
     def _last_error(self) -> int:
         return int(self.kernel32.GetLastError())
