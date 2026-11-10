@@ -59,5 +59,7 @@ strict = true
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
 select = ["E", "F", "I", "UP", "W"]
 ignore = []

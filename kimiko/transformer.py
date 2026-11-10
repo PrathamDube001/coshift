@@ -336,14 +336,15 @@ class CodeTransformer:
                 candidate_source = _apply_source_edits(source_code, edits)
                 ast.parse(candidate_source)
             except Exception as exc:  # noqa: BLE001 - rollback all changes
-                for plan in plans:
-                    if plan.proposal.evidence is not None:
-                        plan.proposal.evidence = None
-                        plan.proposal.verified = False
-                        plan.proposal.verification_notes = (
-                            f"Source edit or final syntax validation failed closed: {exc}"
-                        )
-                        plan.proposal.transformed_code = plan.candidate.original_code
+                note = (
+                    f"Source edit or final syntax validation failed closed: {exc}"
+                )
+                self._rollback_proposals(
+                    plans,
+                    status=PolicyStatus.INSUFFICIENT_EVIDENCE,
+                    reason=note,
+                    notes=note,
+                )
                 transformed_source = source_code
             else:
                 try:
@@ -356,6 +357,9 @@ class CodeTransformer:
                             source_code,
                             candidate_source,
                         )
+                        # Application validation requires the proposal to hold
+                        # the exact sealed evidence being validated.
+                        plan.proposal.evidence = final_evidence
                         decision = self.policy.evaluate_application(
                             plan.proposal,
                             evidence=final_evidence,
@@ -366,14 +370,25 @@ class CodeTransformer:
                             raise PolicyViolation(decision)
                         finalized.append((plan, final_evidence))
                 except Exception as exc:  # noqa: BLE001 - rollback all changes
-                    for plan in plans:
-                        if plan.proposal.evidence is not None:
-                            plan.proposal.evidence = None
-                            plan.proposal.verified = False
-                            plan.proposal.verification_notes = (
-                                f"Final evidence/application policy validation failed closed: {exc}"
-                            )
-                            plan.proposal.transformed_code = plan.candidate.original_code
+                    if isinstance(exc, PolicyViolation):
+                        status = exc.decision.status
+                        reason = exc.decision.reason
+                    else:
+                        status = PolicyStatus.INSUFFICIENT_EVIDENCE
+                        reason = (
+                            "Final evidence/application policy validation "
+                            f"failed closed: {exc}"
+                        )
+                    notes = (
+                        "Final evidence/application policy validation "
+                        f"failed closed: {exc}"
+                    )
+                    self._rollback_proposals(
+                        plans,
+                        status=status,
+                        reason=reason,
+                        notes=notes,
+                    )
                     transformed_source = source_code
                 else:
                     for plan, final_evidence in finalized:
@@ -390,6 +405,25 @@ class CodeTransformer:
             transformed_source=transformed_source,
             proposals=proposals,
         )
+
+    def _rollback_proposals(
+        self,
+        plans: list[_CandidatePlan],
+        *,
+        status: PolicyStatus,
+        reason: str,
+        notes: str,
+    ) -> None:
+        """Reset proposals that had reached a successful candidate state."""
+        for plan in plans:
+            if plan.proposal.evidence is None and not plan.proposal.verified:
+                continue
+            plan.proposal.evidence = None
+            plan.proposal.verified = False
+            plan.proposal.transformed_code = plan.candidate.original_code
+            plan.proposal.policy_status = status
+            plan.proposal.policy_reason = reason
+            plan.proposal.verification_notes = notes
 
     # ------------------------------------------------------------------
     # Internal candidate preparation

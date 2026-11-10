@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -1081,19 +1082,110 @@ def cmd_interactive(args: argparse.Namespace) -> int:
             json_output = _json.dumps(data, indent=2)
             return _output_json_response(json_output, exit_code=1 if run_result.errors else 0)
         else:
-            _print_analysis_summary(
-                run_result,
-                confirmation.project_name,
-                confirmation.discovery_complete,
-                confirmation.incomplete_discovery_acknowledged,
-            )
-            _print_per_file_reports(
-                run_result,
-                show_diff=not args.no_diff,
-                show_blocked=not args.no_blocked,
-                color=args.color,
-            )
-            safe_print("\nNo files were modified.")
+            # Interactive post-analysis menu loop
+            while True:
+                _print_analysis_summary(
+                    run_result,
+                    confirmation.project_name,
+                    confirmation.discovery_complete,
+                    confirmation.incomplete_discovery_acknowledged,
+                )
+                _print_per_file_reports(
+                    run_result,
+                    show_diff=not args.no_diff,
+                    show_blocked=not args.no_blocked,
+                    color=args.color,
+                )
+                safe_print("\nNo files were modified.")
+
+                choice = _prompt_post_analysis_action()
+                if choice is None:
+                    # EOF or interrupt - treat as quit
+                    safe_print("\nExiting.")
+                    break
+
+                if choice == 'q':
+                    safe_print("Exiting without modifications.")
+                    break
+                elif choice == 'd':
+                    safe_print("\n--- Diff ---")
+                    diff_exit_code, diff_errors = _run_diff_on_confirmed_selection(
+                        confirmation.approved_files(),
+                        policy,
+                        listing.root,
+                        show_color=args.color,
+                    )
+                    # Diff errors don't change the main exit code; they're just warnings
+                    safe_print("\nPress Enter to continue...")
+                    _read_response("")
+                elif choice == 'a':
+                    safe_print("\n--- Apply ---")
+
+                    # Check if discovery was complete - Apply requires complete discovery
+                    if not confirmation.discovery_complete:
+                        safe_print(
+                            "Apply is not available because discovery was incomplete. "
+                            "Some paths could not be inspected. "
+                            "Apply requires complete discovery; you must resolve the "
+                            "discovery problem or select a narrower path that can be "
+                            "safely discovered."
+                        )
+                        safe_print("\nPress Enter to continue...")
+                        _read_response("")
+                        continue
+
+                    # Stage 1: Prepare - re-read files, re-analyze, show exact proposals
+                    safe_print("Preparing apply review...")
+                    apply_prep = _prepare_apply_review(
+                        confirmation.approved_files(),
+                        policy,
+                        listing.root,
+                        show_color=args.color,
+                    )
+
+                    if not apply_prep.has_changes:
+                        safe_print("No safe optimizations to apply.")
+                        safe_print("\nPress Enter to continue...")
+                        _read_response("")
+                        continue
+
+                    # Stage 2: Display exact proposals and get explicit approval
+                    _display_apply_review(apply_prep)
+                    if not _confirm_apply_review():
+                        continue
+
+                    # Stage 3: Execute with source verification
+                    apply_exit_code, apply_errors = _execute_apply_review(
+                        apply_prep,
+                        policy,
+                        listing.root,
+                        create_backup=False,
+                        dry_run=False,
+                    )
+                    if apply_exit_code != 0:
+                        safe_print("Apply completed with errors.")
+                    else:
+                        safe_print("Apply completed successfully.")
+                    safe_print("\nPress Enter to continue...")
+                    _read_response("")
+
+                    # After apply, re-check to show updated state
+                    safe_print("Re-checking files after apply...")
+                    run_result = _run_recheck_on_confirmed_selection(
+                        confirmation.approved_files(),
+                        policy,
+                        listing.root,
+                    )
+                elif choice == 'r':
+                    safe_print("\n--- Re-check ---")
+                    run_result = _run_recheck_on_confirmed_selection(
+                        confirmation.approved_files(),
+                        policy,
+                        listing.root,
+                    )
+                else:
+                    safe_print(f"Invalid choice: {choice}. Please enter D, A, R, or Q.")
+                    continue
 
         # Non-zero exit if any analysis errors occurred
         return 1 if run_result.errors else 0
@@ -1382,8 +1474,535 @@ def _policy_application_errors(
     return errors
 
 
+def _metadata_equivalent(left: object, right: object) -> bool:
+    """Compare proposal metadata structurally and deterministically.
+
+    AST nodes are compared by node type, standard fields, and source-location
+    attributes rather than object identity.  Containers are traversed
+    recursively with type-sensitive comparisons.  Unsupported values fail
+    closed.
+    """
+    if type(left) is not type(right):
+        return False
+
+    if isinstance(left, ast.AST) and isinstance(right, ast.AST):
+        left_values = vars(left)
+        right_values = vars(right)
+        expected_names = set(type(left)._fields) | set(type(left)._attributes)
+        if set(left_values) != set(right_values):
+            return False
+        if not set(left_values) <= expected_names:
+            return False
+        return all(
+            _metadata_equivalent(value, right_values[name])
+            for name, value in left_values.items()
+        )
+
+    if isinstance(left, dict) and isinstance(right, dict):
+        if type(left) is not dict:
+            return False
+        if len(left) != len(right):
+            return False
+        right_items = list(right.items())
+        matched = [False] * len(right_items)
+        for left_key, left_value in left.items():
+            for index, (right_key, right_value) in enumerate(right_items):
+                if matched[index] or not _metadata_equivalent(left_key, right_key):
+                    continue
+                if not _metadata_equivalent(left_value, right_value):
+                    return False
+                matched[index] = True
+                break
+            else:
+                return False
+        return all(matched)
+
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        if type(left) not in (list, tuple):
+            return False
+        return len(left) == len(right) and all(
+            _metadata_equivalent(left_item, right_item)
+            for left_item, right_item in zip(left, right)
+        )
+
+    if left is None or left is Ellipsis:
+        return True
+
+    if type(left) in (bool, int, float, complex, str, bytes):
+        return left == right
+
+    return False
+
+
+@dataclass
+class _ApplyReviewItem:
+    """One file's apply review data."""
+    listed_file: ListedFile
+    relative_path: str
+    original_source: str
+    transformed_source: str
+    diff: str
+    proposals: list[OptimizationProposal]
+    content: FileContent
+
+
+@dataclass
+class _ApplyReview:
+    """Prepared apply review for user approval."""
+
+    items: list[_ApplyReviewItem]
+    errors: list[tuple[Path, str]] = field(default_factory=list)
+    unchanged_paths: list[str] = field(default_factory=list)
+    total_blocked: int = 0
+    total_policy_blocked: int = 0
+
+    @property
+    def has_changes(self) -> bool:
+        return len(self.items) > 0
+
+
+def _display_apply_review(review: _ApplyReview, *, dry_run: bool = False) -> None:
+    """Display the exact reviewed changes and proposal details."""
+    heading = (
+        "\nThe following changes would be applied:"
+        if dry_run
+        else "\nThe following changes will be applied:"
+    )
+    safe_print(heading)
+    for item in review.items:
+        safe_print(f"\n  --- {item.relative_path} ---")
+        safe_print(item.diff)
+        safe_print("Proposals:")
+        for proposal in item.proposals:
+            rule_name = getattr(proposal.rule_id, "value", str(proposal.rule_id))
+            safe_print(
+                f"    - {rule_name}: {_proposal_block_reason(proposal)}"
+            )
+
+
+def _confirm_apply_review() -> bool:
+    """Request explicit approval of the exact reviewed changes."""
+    confirm = _read_response("Apply these exact changes? [y/N]: ")
+    if confirm is None or confirm.strip().casefold() not in {"y", "yes"}:
+        safe_print("Apply cancelled.")
+        return False
+    return True
+
+
+def _prepare_apply_review(
+    confirmed_files: tuple[ListedFile, ...],
+    policy: RulePolicy,
+    discovery_root: Path,
+    show_color: bool,
+) -> _ApplyReview:
+    """Prepare apply review by re-reading and re-analyzing confirmed files.
+
+    Returns an ApplyReview with exact proposals and diffs for user approval.
+    """
+    transformer = CodeTransformer(policy=policy)
+    preview = PreviewGenerator()
+
+    review = _ApplyReview(items=[])
+
+    for listed_file in confirmed_files:
+        try:
+            content = _revalidate_and_read(listed_file, discovery_root)
+            result = transformer.transform_source(content.text, listed_file.relative_path)
+        except Exception as exc:
+            reason = _describe_error(exc)
+            print_error(f"Warning: Failed to process {listed_file.relative_path}: {reason}")
+            review.errors.append((listed_file.path, reason))
+            continue
+
+        review.total_blocked += len(result.blocked_proposals)
+        review.total_policy_blocked += sum(
+            1 for proposal in result.proposals if proposal.policy_reason
+        )
+
+        if not result.safe_proposals or result.transformed_source == result.original_source:
+            review.unchanged_paths.append(listed_file.relative_path)
+            continue
+
+        diff = preview.generate_unified_diff(result)
+        if not diff:
+            review.unchanged_paths.append(listed_file.relative_path)
+            continue
+
+        review.items.append(_ApplyReviewItem(
+            listed_file=listed_file,
+            relative_path=listed_file.relative_path,
+            original_source=result.original_source,
+            transformed_source=result.transformed_source,
+            diff=diff,
+            proposals=list(result.safe_proposals),
+            content=content,
+        ))
+
+    return review
+
+
+def _requested_apply_file(discovery: DiscoveryResult) -> Path | None:
+    """Return an explicitly requested file path when it is safe to retain.
+
+    Retaining the lexical requested path lets ``_revalidate_and_read`` detect
+    symlink or junction ancestors that would otherwise be hidden after the
+    discovery root is resolved to the link target.
+    """
+    requested = discovery.requested_root
+    if requested is None or len(discovery.files) != 1:
+        return None
+    try:
+        requested_stat = requested.lstat()
+        if not stat.S_ISREG(requested_stat.st_mode):
+            return None
+        if requested.resolve(strict=True) != discovery.files[0].resolve(strict=True):
+            return None
+    except OSError:
+        return None
+    return requested
+
+
+def _listed_files_for_apply(
+    discovery: DiscoveryResult,
+) -> tuple[ListedFile, ...] | None:
+    """Convert discovery output to ordered, safely represented listed files.
+
+    ``build_listing`` supplies validated root-relative display paths.  The
+    resulting files are reordered to match discovery order, and identifiers are
+    assigned sequentially in that order.
+    """
+    listing = build_listing(discovery)
+    if listing.errors or listing.skipped:
+        for issue in (*listing.errors, *listing.skipped):
+            print_error(
+                f"Error: Cannot safely list {issue.relative_path}: {issue.reason}"
+            )
+        print_error(
+            "Error: Refusing to apply because discovered files could not be "
+            "represented safely."
+        )
+        return None
+
+    by_path = {
+        os.path.normcase(os.fspath(listed_file.path)): listed_file
+        for listed_file in listing.files
+    }
+    if len(by_path) != len(discovery.files):
+        print_error(
+            "Error: Refusing to apply because the discovered file set could "
+            "not be listed unambiguously."
+        )
+        return None
+
+    requested_file = _requested_apply_file(discovery)
+    listed_files: list[ListedFile] = []
+    seen: set[str] = set()
+
+    for identifier, file_path in enumerate(discovery.files, start=1):
+        key = os.path.normcase(os.fspath(file_path))
+        if key in seen:
+            print_error(
+                f"Error: Refusing to apply to duplicate discovered file: {file_path}"
+            )
+            return None
+        seen.add(key)
+
+        listed_file = by_path.get(key)
+        if listed_file is None:
+            print_error(
+                "Error: Refusing to apply because a discovered file could not "
+                f"be listed safely: {file_path}"
+            )
+            return None
+
+        path = listed_file.path
+        if requested_file is not None and len(discovery.files) == 1:
+            path = requested_file
+
+        listed_files.append(
+            ListedFile(
+                identifier=identifier,
+                relative_path=listed_file.relative_path,
+                path=path,
+            )
+        )
+
+    return tuple(listed_files)
+
+
+def _execute_apply_review(
+    review: _ApplyReview,
+    policy: RulePolicy,
+    discovery_root: Path,
+    create_backup: bool,
+    dry_run: bool,
+) -> tuple[int, list[tuple[Path, str]]]:
+    """Execute apply after review approval, with source verification.
+
+    Verifies that each file's source still matches the reviewed source before writing.
+    """
+    transformer = CodeTransformer(policy=policy)
+    preview = PreviewGenerator()
+
+    errors: list[tuple[Path, str]] = []
+    total_applied = 0
+
+    for item in review.items:
+        # Re-validate and re-read the file
+        try:
+            content = _revalidate_and_read(item.listed_file, discovery_root)
+        except Exception as exc:
+            reason = _describe_error(exc)
+            print_error(f"Warning: Failed to process {item.relative_path}: {reason}")
+            errors.append((item.listed_file.path, reason))
+            continue
+
+        # Verify source hasn't changed since review
+        if content.text != item.original_source:
+            reason = "Source file changed after review; apply rejected for this file"
+            print_error(f"Warning: {reason}: {item.relative_path}")
+            errors.append((item.listed_file.path, reason))
+            continue
+
+        # Re-run analysis to get fresh proposals and evidence
+        try:
+            result = transformer.transform_source(content.text, item.relative_path)
+        except Exception as exc:
+            reason = _describe_error(exc)
+            print_error(f"Warning: Failed to process {item.relative_path}: {reason}")
+            errors.append((item.listed_file.path, reason))
+            continue
+
+        if not result.safe_proposals or result.transformed_source == result.original_source:
+            safe_print(f"{item.relative_path}: 0 changes applied (no safe optimizations)")
+            print_blocked_proposals(result.blocked_proposals)
+            continue
+
+        # Verify transformed source matches exactly what was reviewed
+        if result.transformed_source != item.transformed_source:
+            reason = "Transformed output changed since review; apply rejected for this file"
+            print_error(f"Warning: {reason}: {item.relative_path}")
+            errors.append((item.listed_file.path, reason))
+            continue
+
+        # Verify proposals match what was reviewed (multiplicity-preserving comparison)
+        # Compare lengths first
+        if len(item.proposals) != len(result.safe_proposals):
+            reason = "Proposal set changed since review; apply rejected for this file"
+            print_error(f"Warning: {reason}: {item.relative_path}")
+            errors.append((item.listed_file.path, reason))
+            continue
+
+        # Compare proposals position-by-position to preserve multiplicity
+        proposals_pair = zip(item.proposals, result.safe_proposals)
+        for idx, (reviewed_prop, current_prop) in enumerate(proposals_pair):
+            if (current_prop.rule_id != reviewed_prop.rule_id
+                    or current_prop.description != reviewed_prop.description
+                    or current_prop.lineno != reviewed_prop.lineno
+                    or current_prop.original_code != reviewed_prop.original_code
+                    or current_prop.transformed_code != reviewed_prop.transformed_code
+                    or current_prop.is_safe != reviewed_prop.is_safe
+                    or current_prop.hazards != reviewed_prop.hazards
+                    or current_prop.verified != reviewed_prop.verified
+                    or current_prop.verification_notes != reviewed_prop.verification_notes
+                    or current_prop.target_variable != reviewed_prop.target_variable
+                    or not _metadata_equivalent(
+                        current_prop.metadata, reviewed_prop.metadata
+                    )
+                    or current_prop.policy_status != reviewed_prop.policy_status
+                    or current_prop.policy_reason != reviewed_prop.policy_reason
+                    or current_prop.verification_mode != reviewed_prop.verification_mode
+                    or current_prop.evidence != reviewed_prop.evidence):
+                reason = "Proposal details changed since review; apply rejected for this file"
+                print_error(f"Warning: {reason}: {item.relative_path}")
+                errors.append((item.listed_file.path, reason))
+                break
+        else:
+            # All proposals verified
+            pass
+        if errors and errors[-1][0] == item.listed_file.path:
+            continue
+
+        # Final write boundary: every applicable proposal must carry evidence
+        # bound to these exact complete source texts.
+        rejected_reasons = _policy_application_errors(
+            result.safe_proposals,
+            policy,
+            result.original_source,
+            result.transformed_source,
+        )
+        if rejected_reasons:
+            reason = rejected_reasons[0]
+            print_error(
+                f"Warning: Policy boundary rejected a proposal for "
+                f"{item.relative_path}: {reason}"
+            )
+            errors.append((item.listed_file.path, reason))
+            continue
+
+        if dry_run:
+            diff = preview.generate_unified_diff(result)
+            safe_print(
+                f"{item.relative_path}: Would apply {len(result.safe_proposals)} "
+                "optimization(s) [DRY RUN]"
+            )
+            if diff:
+                safe_print(diff)
+            print_blocked_proposals(result.blocked_proposals)
+            total_applied += len(result.safe_proposals)
+            continue
+
+        if create_backup:
+            backup_path = item.listed_file.path.with_suffix(
+                item.listed_file.path.suffix + ".bak"
+            )
+            try:
+                write_atomic_text(
+                    backup_path,
+                    content.text,
+                    content,
+                    trusted_root=discovery_root,
+                    expected_text=None,
+                )
+            except OSError as exc:
+                reason = f"Cannot write backup {backup_path}: {exc}"
+                print_error(f"Warning: {reason}")
+                errors.append((item.listed_file.path, reason))
+                continue
+
+        try:
+            write_atomic_text(
+                item.listed_file.path,
+                result.transformed_source,
+                content,
+                trusted_root=discovery_root,
+                expected_text=content.text,
+            )
+        except OSError as exc:
+            reason = f"Cannot write {item.listed_file.path}: {exc}"
+            print_error(f"Warning: {reason}")
+            errors.append((item.listed_file.path, reason))
+            continue
+
+        safe_print(
+            f"{item.relative_path}: Applied "
+            f"{len(result.safe_proposals)} optimization(s)"
+        )
+        total_applied += len(result.safe_proposals)
+        print_blocked_proposals(result.blocked_proposals)
+
+    safe_print("\nNo files were modified." if dry_run else "")
+    return 1 if errors else 0, errors
+
+
+def _run_diff_on_confirmed_selection(
+    confirmed_files: tuple[ListedFile, ...],
+    policy: RulePolicy,
+    discovery_root: Path,
+    show_color: bool,
+    context_lines: int = 3,
+) -> tuple[int, list[tuple[Path, str]]]:
+    """Run diff on confirmed selection only.
+
+    Returns:
+        (exit_code, errors)
+    """
+    transformer = CodeTransformer(policy=policy)
+    preview = PreviewGenerator()
+
+    errors: list[tuple[Path, str]] = []
+    any_diffs = False
+    total_safe = 0
+    total_blocked = 0
+    total_policy_blocked = 0
+
+    for listed_file in confirmed_files:
+        try:
+            content = _revalidate_and_read(listed_file, discovery_root)
+            result = transformer.transform_source(content.text, listed_file.relative_path)
+        except Exception as exc:
+            reason = _describe_error(exc)
+            print_error(f"Warning: Failed to process {listed_file.relative_path}: {reason}")
+            errors.append((listed_file.path, reason))
+            continue
+
+        total_safe += len(result.safe_proposals)
+        total_blocked += len(result.blocked_proposals)
+        total_policy_blocked += sum(1 for p in result.proposals if p.policy_reason)
+
+        diff = preview.generate_unified_diff(result, context_lines=context_lines)
+        if diff:
+            any_diffs = True
+            if show_color:
+                lines = diff.splitlines(keepends=True)
+                for line in lines:
+                    if line.startswith("+"):
+                        safe_print(f"\033[32m{line}\033[0m")
+                    elif line.startswith("-"):
+                        safe_print(f"\033[31m{line}\033[0m")
+                    elif line.startswith("@@"):
+                        safe_print(f"\033[36m{line}\033[0m")
+                    else:
+                        safe_print(line, end="")
+            else:
+                safe_print(diff)
+
+    if not any_diffs:
+        safe_print("No safe optimizations found.")
+        if total_blocked:
+            safe_print(
+                f"{total_blocked} candidate(s) were blocked or unverified; "
+                "run `kimiko check` for reasons."
+            )
+
+    safe_print("\nNo files were modified.")
+    return 1 if errors else 0, errors
+
+
+def _run_recheck_on_confirmed_selection(
+    confirmed_files: tuple[ListedFile, ...],
+    policy: RulePolicy,
+    discovery_root: Path,
+) -> AnalysisRunResult:
+    """Re-run static analysis on the confirmed selection.
+
+    Rendering is intentionally left to the caller's post-analysis loop so a
+    Re-check produces exactly one summary. This function never writes files.
+    """
+    return _analyze_confirmed_selection(
+        # Create a temporary confirmation-like object
+        # We'll use a simple approach: the function takes confirmed files directly
+        # This is a simplified version that reuses the existing logic
+        # Note: _analyze_confirmed_selection expects a ConfirmationResult
+        # We'll create a minimal one here
+        type('ConfirmationResult', (), {
+            'can_proceed': True,
+            'approved_files': lambda self: confirmed_files,
+        })(),
+        policy,
+        discovery_root,
+    )
+
+
+def _prompt_post_analysis_action() -> str | None:
+    """Display post-analysis menu and return user choice."""
+    safe_print("\n" + "=" * 60)
+    safe_print("Analysis complete. What would you like to do next?")
+    safe_print("=" * 60)
+    safe_print("  [D] View Diff")
+    safe_print("  [A] Apply approved changes")
+    safe_print("  [R] Re-check selected files")
+    safe_print("  [Q] Quit")
+    safe_print("=" * 60)
+
+    response = _read_response("Choice [D/A/R/Q]: ")
+    if response is None:
+        return None
+    return response.strip().casefold()
+
+
 def cmd_apply(args: argparse.Namespace) -> int:
-    """Apply command: write verified optimizations to disk atomically."""
+    """Apply command: review exact verified changes, then write them atomically."""
     path = Path(args.path)
     if _path_is_missing(path):
         print_error(f"Error: Path not found: {path}")
@@ -1405,96 +2024,69 @@ def cmd_apply(args: argparse.Namespace) -> int:
     policy = _build_policy(args)
     if policy is None:
         return 1
-    transformer = CodeTransformer(policy=policy)
-    preview = PreviewGenerator()
 
-    errors: list[tuple[Path, str]] = []
+    listed_files = _listed_files_for_apply(discovery)
+    if listed_files is None:
+        return 1
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    create_backup = bool(getattr(args, "backup", False))
+    show_color = bool(getattr(args, "color", False))
+
+    review = _prepare_apply_review(
+        listed_files,
+        policy,
+        discovery.root,
+        show_color=show_color,
+    )
+    errors = list(review.errors)
     total_applied = 0
-    total_blocked = 0
-    total_policy_blocked = 0
 
-    for file_path in files:
-        print_file_header(_display_name(file_path, discovery.root))
-        if file_path.is_symlink():
-            reason = "Refusing to apply to a symlinked file"
-            print_error(f"Warning: {reason}: {file_path}")
-            errors.append((file_path, reason))
-            continue
+    for relative_path in review.unchanged_paths:
+        safe_print(f"{relative_path}: 0 changes applied (no safe optimizations)")
 
-        try:
-            content = read_text_file(file_path)
-            result = transformer.transform_source(content.text, str(file_path))
-        except Exception as exc:  # noqa: BLE001 - never crash the CLI
-            reason = _describe_error(exc)
-            print_error(f"Warning: Failed to process {file_path}: {reason}")
-            errors.append((file_path, reason))
-            continue
-
-        total_blocked += len(result.blocked_proposals)
-        total_policy_blocked += sum(1 for p in result.proposals if p.policy_reason)
-
-        if not result.safe_proposals or result.transformed_source == result.original_source:
-            safe_print(f"{file_path}: 0 changes applied (no safe optimizations)")
-            print_blocked_proposals(result.blocked_proposals)
-            continue
-
-        # Final write boundary: every applicable proposal must carry evidence
-        # bound to these exact complete source texts.
-        rejected_reasons = _policy_application_errors(
-            result.safe_proposals,
-            policy,
-            result.original_source,
-            result.transformed_source,
-        )
-        if rejected_reasons:
-            reason = rejected_reasons[0]
-            print_error(f"Warning: Policy boundary rejected a proposal for {file_path}: {reason}")
-            errors.append((file_path, reason))
-            continue
-
-        if args.dry_run:
-            diff = preview.generate_unified_diff(result)
-            safe_print(
-                f"{file_path}: Would apply {len(result.safe_proposals)} "
-                "optimization(s) [DRY RUN]"
+    if review.has_changes:
+        _display_apply_review(review, dry_run=dry_run)
+        if dry_run:
+            total_applied = sum(len(item.proposals) for item in review.items)
+            safe_print("\nNo files were modified.")
+        elif _confirm_apply_review():
+            apply_exit_code, apply_errors = _execute_apply_review(
+                review,
+                policy,
+                discovery.root,
+                create_backup=create_backup,
+                dry_run=False,
             )
-            if diff:
-                safe_print(diff)
-            print_blocked_proposals(result.blocked_proposals)
-            total_applied += len(result.safe_proposals)
-            continue
-
-        if args.backup:
-            backup_path = file_path.with_suffix(file_path.suffix + ".bak")
-            try:
-                write_atomic_text(backup_path, content.text, content)
-            except OSError as exc:
-                reason = f"Cannot write backup {backup_path}: {exc}"
-                print_error(f"Warning: {reason}")
-                errors.append((file_path, reason))
-                continue
-
-        try:
-            write_atomic_text(file_path, result.transformed_source, content)
-        except OSError as exc:
-            reason = f"Cannot write {file_path}: {exc}"
-            print_error(f"Warning: {reason}")
-            errors.append((file_path, reason))
-            continue
-
-        safe_print(f"{file_path}: Applied {len(result.safe_proposals)} optimization(s)")
-        total_applied += len(result.safe_proposals)
-        print_blocked_proposals(result.blocked_proposals)
+            errors.extend(apply_errors)
+            failed_paths = {failed_path for failed_path, _ in apply_errors}
+            total_applied = sum(
+                len(item.proposals)
+                for item in review.items
+                if item.listed_file.path not in failed_paths
+            )
+            if errors or apply_exit_code != 0:
+                safe_print("Apply completed with errors.")
+            else:
+                safe_print("Apply completed successfully.")
+        else:
+            safe_print("No files were modified.")
+    elif not review.unchanged_paths and not errors:
+        safe_print("0 changes applied (no safe optimizations)")
 
     if is_directory:
-        label = "optimizations that would be applied" if args.dry_run else "optimizations applied"
+        label = (
+            "optimizations that would be applied"
+            if dry_run
+            else "optimizations applied"
+        )
         print_run_summary(
             files_scanned=len(files),
             optimizations_label=label,
             total_optimizations=total_applied,
-            total_blocked=total_blocked,
+            total_blocked=review.total_blocked,
             errors=errors,
-            total_policy_blocked=total_policy_blocked,
+            total_policy_blocked=review.total_policy_blocked,
         )
 
     return 1 if errors else 0

@@ -715,7 +715,9 @@ class TestUnicodeDecodingRegression:
 class TestSharedHelperUsage:
     """Tests verifying analysis revalidation uses shared discovery helpers."""
 
-    def test_revalidation_uses_shared_unsafe_stat(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_revalidation_uses_shared_unsafe_stat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Revalidation uses discovery.is_unsafe_stat for symlink/junction checks."""
         from kimiko.discovery import is_unsafe_stat as shared_is_unsafe_stat
 
@@ -743,7 +745,9 @@ class TestSharedHelperUsage:
         # Shared helper should have been called
         assert call_count["count"] > 0
 
-    def test_revalidation_uses_shared_is_within(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_revalidation_uses_shared_is_within(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Revalidation uses discovery.is_within for containment checks."""
         from kimiko.discovery import is_within as shared_is_within
 
@@ -795,11 +799,14 @@ class TestSerializedOrdering:
 
         # Check internal order
         successful = [pf for pf in run_result.per_file if pf.result is not None]
-        assert [pf.relative_path for pf in successful] == ["zeta.py", "alpha.py", "epsilon.py", "beta.py"]
+        assert [pf.relative_path for pf in successful] == [
+            "zeta.py", "alpha.py", "epsilon.py", "beta.py"
+        ]
 
         # Check JSON serialization preserves order
-        from kimiko.cli import _build_json_analysis_report
         import json
+
+        from kimiko.cli import _build_json_analysis_report
         json_report = _build_json_analysis_report(
             run_result,
             confirmation.project_name,
@@ -817,7 +824,13 @@ class TestSerializedOrdering:
 class TestJSONIntegrationCLI:
     """CLI-level JSON integration tests for all terminal outcomes."""
 
-    def _run_cli_json(self, tmp_path: Path, input_text: str, files: dict[str, str], cwd: Path | None = None) -> tuple[int, dict]:
+    def _run_cli_json(
+        self,
+        tmp_path: Path,
+        input_text: str,
+        files: dict[str, str],
+        cwd: Path | None = None,
+    ) -> tuple[int, dict]:
         """Run kimiko CLI with JSON output and parse the result."""
         import subprocess
         import sys
@@ -840,7 +853,10 @@ class TestJSONIntegrationCLI:
         try:
             data = json.loads(stdout)
         except json.JSONDecodeError as e:
-            pytest.fail(f"stdout is not valid JSON: {e}\nstdout: {result.stdout}\nstderr: {result.stderr}")
+            pytest.fail(
+                f"stdout is not valid JSON: {e}\n"
+                f"stdout: {result.stdout}\nstderr: {result.stderr}"
+            )
 
         return result.returncode, data
 

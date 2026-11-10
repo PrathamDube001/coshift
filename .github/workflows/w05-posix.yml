@@ -1,0 +1,54 @@
+name: W-05 POSIX verification
+
+on:
+  push:
+    branches: [termi]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  posix-verification:
+    name: Ubuntu POSIX verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Confirm POSIX runner
+        run: |
+          uv run python -c "import os, sys; print(sys.version); print(sys.platform, os.name); assert os.name == 'posix'"
+          uname -a
+
+      - name: Run W-05 POSIX tests
+        run: |
+          set -euo pipefail
+          uv run pytest \
+            "tests/test_writer.py::TestPosixWriterSafety::test_existing_destination_temp_is_restricted_at_replacement" \
+            "tests/test_writer.py::TestPosixWriterSafety::test_new_destination_uses_probe_and_restricted_temp" \
+            -v | tee w05-posix-tests.log
+          passed=$(grep -c " PASSED" w05-posix-tests.log || true)
+          if [ "$passed" -ne 2 ]; then
+            echo "Expected 2 PASSED W-05 POSIX tests, got $passed"
+            exit 1
+          fi
+
+      - name: Full validation
+        run: |
+          uv run python -m py_compile kimiko/writer.py tests/test_writer.py
+          uv run ruff check kimiko tests examples
+          uv run mypy kimiko
+          uv run pytest tests/test_writer.py -q
+          uv run pytest -q
+          git diff --check

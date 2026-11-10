@@ -1,10 +1,10 @@
-"""M1.2 isolation contracts and deny gate.
+"""M1.4 isolation contracts, capability probes, and deny gate.
 
-This package provides immutable contracts, a signed approval manifest loader,
-a permanently unavailable null backend, and a fail-closed gate. It does not
-provide a sandbox runner and cannot execute analyzed source. It must not be
-imported by Kimiko's core analysis, policy, transformer, verifier, or CLI
-modules.
+This package provides immutable contracts, capability probes, signed approval
+manifests, a permanently unavailable null backend, and a fail-closed gate.
+It does not provide a sandbox runner and cannot execute analyzed source.
+It must not be imported by Kimiko's core analysis, policy, transformer,
+verifier, or CLI modules.
 """
 
 from __future__ import annotations
@@ -18,10 +18,26 @@ from kimiko.isolation.approval import (
     TrustedApprovalKey,
     VerifiedApprovalManifest,
     VerifiedBackendApproval,
-    _build_signed_manifest,
-    _make_test_trust_root,
-    _sign_approval_payload,
     load_approval_manifest,
+)
+from kimiko.isolation.conformance import (
+    STANDARD_CONFORMANCE_TESTS,
+    STANDARD_SUITES,
+    STANDARD_SUITES_BY_ID,
+    STANDARD_TESTS_BY_ID,
+    ConformanceReport,
+    ConformanceSuiteResult,
+    ConformanceSuiteSpec,
+    ConformanceTestCategory,
+    ConformanceTestResult,
+    ConformanceTestSeverity,
+    ConformanceTestSpec,
+    build_conformance_report,
+    current_platform,
+    evaluate_conformance_suite,
+    load_conformance_report,
+    normalize_platform,
+    platform_matches,
 )
 from kimiko.isolation.contracts import (
     ALLOWED_ENVIRONMENT_NAMES,
@@ -67,6 +83,16 @@ from kimiko.isolation.errors import (
     IsolationError,
     IsolationUnavailableError,
 )
+from kimiko.isolation.evidence import (
+    ConformanceOutcome,
+    EscapeResistanceEvidence,
+    ResourceEnforcementTest,
+    SuiteEvidenceReport,
+    TestResult,
+    TestResultEntry,
+    TestSuiteCategory,
+    TestSuiteResult,
+)
 from kimiko.isolation.gate import (
     DynamicVerificationGate,
     DynamicVerificationRequest,
@@ -74,7 +100,34 @@ from kimiko.isolation.gate import (
     GateStatus,
     ThreatModel,
 )
+from kimiko.isolation.identity import (
+    AttestationType,
+    BackendAttestation,
+    BackendIdentity,
+    BackendIdentityState,
+    MeasurementEntry,
+    RuntimeDigest,
+    verify_identity_evidence,
+)
 from kimiko.isolation.null import NullIsolationBackend
+from kimiko.isolation.probe import (
+    LINUX_PROBE_CATALOG,
+    MAX_SNAPSHOT_AGE,
+    PROBE_VERSION,
+    SNAPSHOT_FUTURE_TOLERANCE,
+    SNAPSHOT_SCHEMA_VERSION,
+    WINDOWS_PROBE_CATALOG,
+    CapabilitySnapshot,
+    LinuxProbe,
+    ProbeDefinition,
+    ProbeResult,
+    ProbeState,
+    WindowsProbe,
+    create_capability_snapshot,
+    create_capability_snapshot_from_probes,
+    load_capability_snapshot,
+    run_all_probes,
+)
 
 __all__ = [
     "ALLOWED_ENVIRONMENT_NAMES",
@@ -94,12 +147,10 @@ __all__ = [
     "MAX_WALL_SECONDS",
     "FIXED_GUEST_WORKSPACE",
     "AcquiredHostSource",
-    "ApprovalManifest",
     "ApprovalManifestError",
     "ApprovalPayload",
     "ApprovalTrustRoot",
     "ApprovalVerifier",
-    "BackendApproval",
     "BackendCapabilities",
     "BackendKind",
     "ContractValidationError",
@@ -134,7 +185,53 @@ __all__ = [
     "validate_guest_relative_path",
     "validate_host_source_path",
     "validate_sha256_digest",
-    "_make_test_trust_root",
-    "_sign_approval_payload",
-    "_build_signed_manifest",
+    # M1.4 exports
+    "BackendIdentity",
+    "BackendIdentityState",
+    "BackendAttestation",
+    "AttestationType",
+    "MeasurementEntry",
+    "RuntimeDigest",
+    "verify_identity_evidence",
+    "ResourceEnforcementTest",
+    "EscapeResistanceEvidence",
+    "SuiteEvidenceReport",
+    "TestResult",
+    "TestResultEntry",
+    "TestSuiteCategory",
+    "TestSuiteResult",
+    "ConformanceOutcome",
+    "ConformanceReport",
+    "MAX_SNAPSHOT_AGE",
+    "PROBE_VERSION",
+    "SNAPSHOT_FUTURE_TOLERANCE",
+    "SNAPSHOT_SCHEMA_VERSION",
+    "ProbeDefinition",
+    "ProbeState",
+    "ProbeResult",
+    "CapabilitySnapshot",
+    "WINDOWS_PROBE_CATALOG",
+    "LINUX_PROBE_CATALOG",
+    "WindowsProbe",
+    "LinuxProbe",
+    "run_all_probes",
+    "create_capability_snapshot",
+    "create_capability_snapshot_from_probes",
+    "load_capability_snapshot",
+    "ConformanceTestSpec",
+    "ConformanceSuiteSpec",
+    "ConformanceTestResult",
+    "ConformanceSuiteResult",
+    "ConformanceTestCategory",
+    "ConformanceTestSeverity",
+    "STANDARD_CONFORMANCE_TESTS",
+    "STANDARD_SUITES",
+    "STANDARD_TESTS_BY_ID",
+    "STANDARD_SUITES_BY_ID",
+    "build_conformance_report",
+    "current_platform",
+    "evaluate_conformance_suite",
+    "load_conformance_report",
+    "normalize_platform",
+    "platform_matches",
 ]

@@ -1,8 +1,10 @@
 """Tests for the conservative transformer boundary and source editing.
 
-All production rules are quarantined.  Public transformation APIs must remain
-blocked; private pure renderers and the exact source-edit utility are tested
-directly so implementation regressions are still visible.
+All production rules are quarantined and remain blocked under the production
+default policy.  Tests use a narrowly scoped test-only policy where necessary
+to exercise evidence attachment; private pure renderers and the exact
+source-edit utility are tested directly so implementation regressions are
+still visible.
 """
 
 from __future__ import annotations
@@ -12,15 +14,76 @@ import ast
 import pytest
 
 from kimiko.analyzer import CodeAnalyzer
-from kimiko.models import PolicyStatus, RuleID
-from kimiko.policy import PolicyViolation
+from kimiko.models import (
+    OptimizationProposal,
+    PolicyStatus,
+    RuleID,
+    VerificationEvidence,
+    VerificationMode,
+)
+from kimiko.policy import PolicyDecision, PolicyViolation, RulePolicy
 from kimiko.transformer import (
+    CodeTransformer,
     OverlappingSourceEditsError,
     _apply_source_edits,
     _has_comment_in_range,
     _SourceEdit,
 )
 from tests.helpers import candidate_for, make_test_transformer
+
+
+class _AllowLoopToCompPolicy(RulePolicy):
+    """Test-only policy that permits exactly LOOP_TO_COMP."""
+
+    def evaluate_rule(self, rule_id: RuleID | str) -> PolicyDecision:
+        if rule_id is RuleID.LOOP_TO_COMP:
+            return PolicyDecision(
+                allowed=True,
+                status=PolicyStatus.ALLOWED,
+                reason="Test-only policy permits LOOP_TO_COMP",
+                rule_id=RuleID.LOOP_TO_COMP,
+            )
+        return super().evaluate_rule(rule_id)
+
+
+class _RejectAfterEvidenceValidationPolicy(_AllowLoopToCompPolicy):
+    """Test-only policy that validates evidence, then denies application."""
+
+    application_checks: list[tuple[bool, bool]]
+    reject_at: int
+
+    def __init__(self, reject_at: int = 1) -> None:
+        super().__init__()
+        object.__setattr__(self, "reject_at", reject_at)
+        object.__setattr__(self, "application_checks", [])
+
+    def evaluate_application(
+        self,
+        proposal: OptimizationProposal,
+        *,
+        evidence: VerificationEvidence | None = None,
+        original_source: str | None = None,
+        transformed_source: str | None = None,
+    ) -> PolicyDecision:
+        decision = super().evaluate_application(
+            proposal,
+            evidence=evidence,
+            original_source=original_source,
+            transformed_source=transformed_source,
+        )
+        self.application_checks.append(
+            (proposal.evidence is evidence, decision.allowed)
+        )
+        if len(self.application_checks) == self.reject_at and decision.allowed:
+            return PolicyDecision(
+                allowed=False,
+                status=PolicyStatus.INSUFFICIENT_EVIDENCE,
+                reason=(
+                    "Test-only application rejection after evidence validation"
+                ),
+                rule_id=proposal.rule_id,
+            )
+        return decision
 
 PRIVATE_RENDER_CASES = [
     (
@@ -310,3 +373,103 @@ class TestAnalysisResultProperties:
         result = make_test_transformer().transform_source(source)
         assert result.safe_proposals == []
         assert len(result.blocked_proposals) == 1
+
+
+class TestTransformSourceEvidenceAttachment:
+    """Real transform_source evidence attachment and rollback behavior."""
+
+    def test_transform_source_attaches_finalized_evidence(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+        policy = _AllowLoopToCompPolicy()
+        result = CodeTransformer(policy=policy).transform_source(
+            source, "sample.py"
+        )
+
+        assert result.transformed_source == "result = [x * 2 for x in items]\n"
+        assert len(result.proposals) == 1
+        proposal = result.proposals[0]
+        assert proposal.rule_id is RuleID.LOOP_TO_COMP
+        assert proposal.verified is True
+        assert proposal.evidence is not None
+        assert proposal.is_applicable is True
+        assert result.safe_proposals == [proposal]
+        assert proposal.evidence.validates(
+            proposal, result.original_source, result.transformed_source
+        )
+        assert proposal.evidence.verification_mode is VerificationMode.STATIC
+
+    def test_test_policy_is_narrow_and_default_policy_still_rejects(self):
+        default_decision = RulePolicy.default().evaluate_rule(
+            RuleID.LOOP_TO_COMP
+        )
+        assert default_decision.allowed is False
+        assert default_decision.status is PolicyStatus.RULE_QUARANTINED
+
+        policy = _AllowLoopToCompPolicy()
+        assert policy.evaluate_rule(RuleID.LOOP_TO_COMP).allowed is True
+        assert (
+            policy.evaluate_rule(RuleID.DICT_GET).status
+            is PolicyStatus.RULE_QUARANTINED
+        )
+
+    def test_dynamic_verification_remains_unavailable(self):
+        decision = _AllowLoopToCompPolicy().evaluate_verification(
+            RuleID.LOOP_TO_COMP, VerificationMode.DYNAMIC
+        )
+        assert decision.allowed is False
+        assert decision.status is PolicyStatus.VERIFICATION_UNAVAILABLE
+
+    def test_application_rejection_rolls_back_evidence_and_state(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+        policy = _RejectAfterEvidenceValidationPolicy()
+        result = CodeTransformer(policy=policy).transform_source(
+            source, "sample.py"
+        )
+
+        assert policy.application_checks == [(True, True)]
+        assert result.original_source == source
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert len(result.proposals) == 1
+        proposal = result.proposals[0]
+        assert proposal.evidence is None
+        assert proposal.verified is False
+        assert proposal.is_applicable is False
+        assert proposal.transformed_code == proposal.original_code
+        assert proposal.policy_status is PolicyStatus.INSUFFICIENT_EVIDENCE
+        assert proposal.policy_reason == (
+            "Test-only application rejection after evidence validation"
+        )
+        assert (
+            "Final evidence/application policy validation failed closed"
+            in proposal.verification_notes
+        )
+
+    def test_late_application_rejection_rolls_back_all_proposals(self):
+        source = (
+            "result = []\n"
+            "for x in items:\n"
+            "    result.append(x * 2)\n"
+            "other = []\n"
+            "for y in values:\n"
+            "    other.append(y + 1)\n"
+        )
+        policy = _RejectAfterEvidenceValidationPolicy(reject_at=2)
+        result = CodeTransformer(policy=policy).transform_source(
+            source, "sample.py"
+        )
+
+        assert policy.application_checks == [(True, True), (True, True)]
+        assert result.original_source == source
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert len(result.proposals) == 2
+        for proposal in result.proposals:
+            assert proposal.evidence is None
+            assert proposal.verified is False
+            assert proposal.is_applicable is False
+            assert proposal.transformed_code == proposal.original_code
+            assert proposal.policy_status is PolicyStatus.INSUFFICIENT_EVIDENCE
+            assert proposal.policy_reason == (
+                "Test-only application rejection after evidence validation"
+            )
