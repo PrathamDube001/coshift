@@ -1993,6 +1993,12 @@ class TestPosixWriterSafety:
 
         monkeypatch.setattr(writer_module.os, "open", tracking_open)
         monkeypatch.setattr(writer_module.os, "replace", checking_replace)
+        monkeypatch.setattr(
+            writer_module.os,
+            "supports_dir_fd",
+            writer_module.os.supports_dir_fd
+            | {tracking_open, checking_replace},
+        )
 
         write_atomic_text(path, "x = 2\n", metadata, trusted_root=root)
 
@@ -2050,6 +2056,12 @@ class TestPosixWriterSafety:
 
         monkeypatch.setattr(writer_module.os, "open", tracking_open)
         monkeypatch.setattr(writer_module.os, "replace", checking_replace)
+        monkeypatch.setattr(
+            writer_module.os,
+            "supports_dir_fd",
+            writer_module.os.supports_dir_fd
+            | {tracking_open, checking_replace},
+        )
 
         original_umask = os.umask(0o002)
         try:
