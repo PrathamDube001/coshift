@@ -266,7 +266,9 @@ def _write_posix(
     metadata: FileContent | None,
 ) -> None:
     """Write using descriptor-relative POSIX operations."""
-    required = (os.open, os.replace, os.stat, os.unlink)
+    # os.replace() is the operation used below, but the registered
+    # descriptor-relative capability for rename/replace is os.rename.
+    required = (os.open, os.rename, os.stat, os.unlink)
     if not all(function in os.supports_dir_fd for function in required):
         raise OSError(
             "Descriptor-relative filesystem operations are unavailable; "

@@ -1775,6 +1775,11 @@ class TestPosixWriterSafety:
             return real_open(file, flags, mode, dir_fd=dir_fd)
 
         monkeypatch.setattr(writer_module.os, "open", replacing_open)
+        monkeypatch.setattr(
+            writer_module.os,
+            "supports_dir_fd",
+            writer_module.os.supports_dir_fd | {replacing_open},
+        )
 
         with pytest.raises(OSError):
             write_atomic_text(
@@ -1824,6 +1829,11 @@ class TestPosixWriterSafety:
             return real_open(file, flags, mode, dir_fd=dir_fd)
 
         monkeypatch.setattr(writer_module.os, "open", replacing_open)
+        monkeypatch.setattr(
+            writer_module.os,
+            "supports_dir_fd",
+            writer_module.os.supports_dir_fd | {replacing_open},
+        )
 
         with pytest.raises(OSError, match="identity"):
             write_atomic_text(
