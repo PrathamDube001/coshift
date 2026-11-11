@@ -46,6 +46,31 @@ class TestCLICheck:
         assert "SCOPE_LEAK" in stdout
         assert file_path.read_text() == UNSAFE_SOURCE
 
+    def test_check_accepts_safe_dict_comp_by_default(self, tmp_path: Path):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        file_path = tmp_path / "dict_comp.py"
+        file_path.write_text(source)
+
+        exit_code, stdout, stderr = run_cli(["check", str(file_path)])
+
+        assert exit_code == 0
+        assert "dict_comprehension" in stdout
+        assert "Safe & Verified: 1" in stdout
+        assert "d = {k: v for k, v in [(1, 2)]}" in stdout
+        assert file_path.read_text() == source
+
+    def test_check_blocks_unsafe_dict_comp(self, tmp_path: Path):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        file_path = tmp_path / "dict_comp.py"
+        file_path.write_text(source)
+
+        exit_code, stdout, stderr = run_cli(["check", str(file_path)])
+
+        assert exit_code == 0
+        assert "BLOCKED (UNSAFE)" in stdout
+        assert "EXCEPTION_VISIBILITY" in stdout
+        assert file_path.read_text() == source
+
     def test_explicit_quarantined_enable_fails_closed(self, tmp_path: Path):
         file_path = tmp_path / "sample.py"
         file_path.write_text(LOOP_SOURCE)
@@ -260,10 +285,10 @@ class TestCLIRules:
             "identity_compare",
         ]:
             assert value in stdout
-        assert stdout.count("Maturity: quarantined") == 4
-        assert stdout.count("Maturity: stable") == 3
-        assert stdout.count("Default: enabled") == 3
-        assert stdout.count("Default: disabled") == 4
+        assert stdout.count("Maturity: quarantined") == 3
+        assert stdout.count("Maturity: stable") == 4
+        assert stdout.count("Default: enabled") == 4
+        assert stdout.count("Default: disabled") == 3
         assert "SCOPE_LEAK" in stdout
         assert "EAGER_EVALUATION_HAZARD" in stdout
         assert "UNHASHABLE_ELEMENT" in stdout

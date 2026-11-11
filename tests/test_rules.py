@@ -27,7 +27,12 @@ class TestRuleRegistry:
         assert [spec.rule_id for spec in specs] == list(RuleID)
 
     def test_only_qualified_rules_are_stable_and_default_enabled(self):
-        qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+        qualified = {
+            RuleID.LOOP_TO_COMP,
+            RuleID.LIST_TO_SET_IN,
+            RuleID.SET_COMP,
+            RuleID.DICT_COMP,
+        }
         stable = [
             spec for spec in RULE_SPECS.values()
             if spec.maturity is RuleMaturity.STABLE
@@ -89,7 +94,7 @@ class TestRegistryValidation:
             replace(spec, safety_requirements=())
 
     def test_quarantined_rule_cannot_be_default_enabled(self):
-        spec = RULE_SPECS[RuleID.DICT_COMP]
+        spec = RULE_SPECS[RuleID.DICT_GET]
         with pytest.raises(ValueError, match="stable rules"):
             replace(spec, default_enabled=True)
 

@@ -224,12 +224,12 @@ class TestCliSafety:
         assert file_path.read_text(encoding="utf-8") == source
 
     def test_quarantined_rule_is_rejected_with_useful_error(self, tmp_path: Path):
-        source = "d = {}\nfor k, v in items:\n    d[k] = v"
-        file_path = tmp_path / "dict_comp.py"
+        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
+        file_path = tmp_path / "dict_get.py"
         file_path.write_text(source, encoding="utf-8")
 
         exit_code, _stdout, stderr = _run_cli(
-            ["check", str(file_path), "--enable-rule", "dict_comprehension"]
+            ["check", str(file_path), "--enable-rule", "dict_get_default"]
         )
 
         assert exit_code == 1

@@ -42,7 +42,12 @@ from tests.helpers import (
 )
 
 _QUALIFIED_RULES = frozenset(
-    {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+    {
+        RuleID.LOOP_TO_COMP,
+        RuleID.LIST_TO_SET_IN,
+        RuleID.SET_COMP,
+        RuleID.DICT_COMP,
+    }
 )
 _QUARANTINED_RULES = tuple(
     rule for rule in RuleID if rule not in _QUALIFIED_RULES

@@ -179,7 +179,12 @@ class TestForgedTrustInputs:
         assert "element" in notes.lower()
 
     def test_only_qualified_rules_are_promoted(self):
-        qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+        qualified = {
+            RuleID.LOOP_TO_COMP,
+            RuleID.LIST_TO_SET_IN,
+            RuleID.SET_COMP,
+            RuleID.DICT_COMP,
+        }
         assert len(RULE_SPECS) == len(RuleID)
         for rule_id in RuleID:
             spec = RULE_SPECS[rule_id]

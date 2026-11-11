@@ -1,7 +1,8 @@
 """Tests for static verification and source-bound evidence.
 
-``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and ``SET_COMP`` are production-qualified
-and enabled by default; the other four rules remain quarantined.  Public
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, and ``DICT_COMP`` are
+production-qualified and enabled by default; the other three rules remain
+quarantined.  Public
 verification still fails closed for quarantined rules, unsafe candidates, and
 missing or mismatched source.  Pure structural checks and the sealed evidence
 contract are tested directly to catch verifier regressions.
@@ -526,6 +527,216 @@ class TestLoopToCompRemediationVerification:
             "EXCEPTION_VISIBILITY" in result.notes
             or "PARTIAL_MUTATION" in result.notes
         )
+
+
+class _AllowDictCompPolicy(RulePolicy):
+    """Test-only policy that permits exactly DICT_COMP verification."""
+
+    def evaluate_rule(self, rule_id: RuleID | str) -> PolicyDecision:
+        if rule_id is RuleID.DICT_COMP:
+            return PolicyDecision(
+                allowed=True,
+                status=PolicyStatus.ALLOWED,
+                reason="test-only DICT_COMP enablement",
+                rule_id=RuleID.DICT_COMP,
+            )
+        return super().evaluate_rule(rule_id)
+
+
+class TestDictCompRemediationVerification:
+    """The verifier independently re-derives the DICT_COMP safe domain."""
+
+    @staticmethod
+    def _verifier() -> EquivalenceVerifier:
+        return EquivalenceVerifier(policy=_AllowDictCompPolicy())
+
+    def test_verifier_accepts_safe_literal_pairs(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is True
+        assert result.evidence is not None
+
+    def test_verifier_accepts_safe_empty_literal(self):
+        source = "d = {}\nfor k, v in []:\n    d[k] = v"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is True
+        assert result.evidence is not None
+
+    def test_verifier_rejects_bare_name_iterable(self):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert result.evidence is None
+        assert "EXCEPTION_VISIBILITY" in result.notes
+        assert "PARTIAL_MUTATION" in result.notes
+
+    def test_verifier_rejects_value_call(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = risky(v)"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "VALUE_EXPRESSION_PRESERVATION" in result.notes
+
+    def test_verifier_rejects_dict_constructor(self):
+        source = "d = dict()\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "CUSTOM_MAPPING_SEMANTICS" in result.notes
+
+    def test_verifier_rejects_target_self_reference(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = (v, d)"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "SELF_REFERENCE" in result.notes
+
+    def test_verifier_rejects_loop_variable_rebinding_target(self):
+        source = "d = {}\nfor d, v in [(1, 2)]:\n    d[d] = v"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "ALIASING" in result.notes
+
+    def test_verifier_rejects_scope_leak(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nprint(v)"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "SCOPE_LEAK" in result.notes
+
+    def test_verifier_rejects_shadowing(self):
+        source = "v = 99\nd = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "SCOPE_LEAK" in result.notes
+
+    def test_verifier_rejects_identity_observation(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nprint(id(d))"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "ALIASING" in result.notes
+
+    def test_verifier_rejects_target_used_after_loop(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nprint(d)"
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "ALIASING" in result.notes
+
+    def test_verifier_rejects_indirect_id_observation(self):
+        source = (
+            "my_id = id\n"
+            "d = {}\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v\n"
+            "print(my_id(d))"
+        )
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "ALIASING" in result.notes
+
+    def test_verifier_rejects_weakref_observation(self):
+        source = (
+            "import weakref\n"
+            "d = {}\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v\n"
+            "r = weakref.ref(d)"
+        )
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "ALIASING" in result.notes
+
+    @pytest.mark.parametrize("name", ["k", "v", "d"])
+    def test_verifier_rejects_pre_existing_closure_capture(self, name):
+        source = (
+            f"def f():\n"
+            f"    return {name}\n"
+            f"d = {{}}\n"
+            f"for k, v in [(1, 2)]:\n"
+            f"    d[k] = v"
+        )
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert (
+            "CLOSURE_CAPTURE" in result.notes or "ALIASING" in result.notes
+        )
+
+    def test_verifier_rejects_sibling_block_scope_leak(self):
+        source = (
+            "if cond:\n"
+            "    d = {}\n"
+            "    for k, v in [(1, 2)]:\n"
+            "        d[k] = v\n"
+            "print(k)"
+        )
+        candidate, rendered = _render(source, RuleID.DICT_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "SCOPE_LEAK" in result.notes
+
+    def test_forged_safety_flags_do_not_bypass_verifier(self):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        proposal = _proposal(source, RuleID.DICT_COMP)
+        proposal.is_safe = True
+        proposal.hazards = []
+        proposal.verified = True
+        verified, notes = self._verifier().verify_proposal(
+            proposal, source_code=source
+        )
+        assert verified is False
+        assert "EXCEPTION_VISIBILITY" in notes or "PARTIAL_MUTATION" in notes
+
+    def test_forged_transformed_source_cannot_bypass_safety(self):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        candidate = _candidate(source, RuleID.DICT_COMP)
+        forged = "d = {k: v for k, v in [(1, 2)]}"
+        result = self._verifier().verify_candidate(candidate, source, forged)
+        assert result.verified is False
+        assert (
+            "EXCEPTION_VISIBILITY" in result.notes
+            or "PARTIAL_MUTATION" in result.notes
+        )
+
+    def test_forged_metadata_does_not_bypass_verifier(self):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        candidate = _candidate(source, RuleID.DICT_COMP)
+        candidate.metadata["iterable_node"] = ast.parse(
+            "[(1, 2)]", mode="eval"
+        ).body
+        candidate.metadata["value_node"] = ast.parse("v", mode="eval").body
+        rendered = "d = {k: v for k, v in [(1, 2)]}"
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert (
+            "EXCEPTION_VISIBILITY" in result.notes
+            or "PARTIAL_MUTATION" in result.notes
+        )
+
+    def test_forged_transformed_value_is_rejected_by_structure(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        candidate = _candidate(source, RuleID.DICT_COMP)
+        forged = "d = {k: 0 for k, v in [(1, 2)]}"
+        result = self._verifier().verify_candidate(candidate, source, forged)
+        assert result.verified is False
+        assert "value" in result.notes.lower()
+
+    def test_forged_transformed_iterable_is_rejected_by_structure(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        candidate = _candidate(source, RuleID.DICT_COMP)
+        forged = "d = {k: v for k, v in [(3, 4)]}"
+        result = self._verifier().verify_candidate(candidate, source, forged)
+        assert result.verified is False
+        assert "iterable" in result.notes.lower()
 
 
 class TestEvidenceContract:

@@ -138,11 +138,20 @@ _RULE_SPECS: tuple[RuleSpec, ...] = (
             "Convert a dictionary initialization and assignment loop into a "
             "dict comprehension."
         ),
-        maturity=RuleMaturity.QUARANTINED,
-        default_enabled=False,
+        maturity=RuleMaturity.STABLE,
+        default_enabled=True,
         required_verification=VerificationMode.STATIC,
         version="0.1.0",
-        safety_requirements=("SCOPE_LEAK", "SELF_REFERENCE", "VALUE_EXPRESSION_PRESERVATION"),
+        safety_requirements=(
+            "SCOPE_LEAK",
+            "SELF_REFERENCE",
+            "VALUE_EXPRESSION_PRESERVATION",
+            "ALIASING",
+            "CLOSURE_CAPTURE",
+            "CUSTOM_MAPPING_SEMANTICS",
+            "EXCEPTION_VISIBILITY",
+            "PARTIAL_MUTATION",
+        ),
     ),
     RuleSpec(
         rule_id=RuleID.ANY_ALL_LOOP,

@@ -371,7 +371,12 @@ def test_normal_cli_dependency_does_not_reference_isolation() -> None:
 
 
 def test_qualified_rules_are_promoted() -> None:
-    qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+    qualified = {
+        RuleID.LOOP_TO_COMP,
+        RuleID.LIST_TO_SET_IN,
+        RuleID.SET_COMP,
+        RuleID.DICT_COMP,
+    }
     for rule_id in qualified:
         spec = next(
             spec for spec in iter_rule_specs() if spec.rule_id is rule_id
@@ -384,8 +389,13 @@ def test_qualified_rules_are_promoted() -> None:
         assert decision.status is PolicyStatus.ALLOWED
 
 
-def test_other_four_rules_remain_quarantined() -> None:
-    qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+def test_other_three_rules_remain_quarantined() -> None:
+    qualified = {
+        RuleID.LOOP_TO_COMP,
+        RuleID.LIST_TO_SET_IN,
+        RuleID.SET_COMP,
+        RuleID.DICT_COMP,
+    }
     specs = iter_rule_specs()
     assert len(specs) == 7
     policy = RulePolicy.default()

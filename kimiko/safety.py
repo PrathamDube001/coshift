@@ -377,6 +377,9 @@ class SafetyAnalyzer:
         # For SET_COMP and DICT_COMP, we have loop_var(s) and iterable_node
         if candidate.rule_id == RuleID.SET_COMP:
             loop_var = metadata.get("loop_var")
+            loop_vars: tuple[str, ...] = (
+                (loop_var,) if isinstance(loop_var, str) else ()
+            )
             iterable_node = metadata.get("iterable_node")
             elt_node = metadata.get("elt_node")
             cond_node = metadata.get("cond_node")
@@ -385,7 +388,12 @@ class SafetyAnalyzer:
             target_var = candidate.target_variable
         elif candidate.rule_id == RuleID.DICT_COMP:
             # For dict comp, we have two loop variables (key, value)
-            loop_vars = metadata.get("loop_vars", (None, None))
+            raw_loop_vars = metadata.get("loop_vars", (None, None))
+            loop_vars = (
+                tuple(name for name in raw_loop_vars if isinstance(name, str))
+                if isinstance(raw_loop_vars, tuple)
+                else ()
+            )
             loop_var = loop_vars[0] if loop_vars else None  # Use key var as primary
             iterable_node = metadata.get("iterable_node")
             cond_node = None  # Dict comp doesn't have filter condition in current impl
@@ -395,33 +403,39 @@ class SafetyAnalyzer:
         else:
             return []
 
-        # SCOPE_LEAK: Check if loop_var is used after the loop
-        if loop_var:
-            if self._is_name_used_in_stmts(loop_var, following_stmts):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=(
-                        f"Loop variable '{loop_var}' is used after the loop; "
-                        "comprehension would not leak it"
-                    ),
-                    lineno=candidate.lineno,
-                ))
-            # Also check if nested inside another loop that reads loop_var
-            enclosing_scope = metadata.get("enclosing_scope_node")
-            if enclosing_scope and self._is_nested_in_loop_reading_var(enclosing_scope, loop_var):
-                hazards.append(SafetyHazard(
-                    hazard_type="SCOPE_LEAK",
-                    description=(
-                        f"Loop variable '{loop_var}' is read by outer loop; "
-                        "comprehension would change scope"
-                    ),
-                    lineno=candidate.lineno,
-                ))
+        # SCOPE_LEAK: Check if any loop variable is used after the loop.
+        # DICT_COMP performs the same check lexically over the whole enclosing
+        # scope in ``_check_dict_comp_specific_safety`` so leaks from sibling
+        # blocks and nested scopes are covered too.
+        if candidate.rule_id == RuleID.SET_COMP:
+            for name in loop_vars:
+                if self._is_name_used_in_stmts(name, following_stmts):
+                    hazards.append(SafetyHazard(
+                        hazard_type="SCOPE_LEAK",
+                        description=(
+                            f"Loop variable '{name}' is used after the loop; "
+                            "comprehension would not leak it"
+                        ),
+                        lineno=candidate.lineno,
+                    ))
+                # Also check if nested inside another loop that reads the variable
+                if enclosing_scope and self._is_nested_in_loop_reading_var(
+                    enclosing_scope, name
+                ):
+                    hazards.append(SafetyHazard(
+                        hazard_type="SCOPE_LEAK",
+                        description=(
+                            f"Loop variable '{name}' is read by outer loop; "
+                            "comprehension would change scope"
+                        ),
+                        lineno=candidate.lineno,
+                    ))
 
         # SELF_REFERENCE: Check if target_variable is referenced anywhere a
         # comprehension evaluates after rebinding the target.  For SET_COMP
         # that includes the element and the optional filter condition, not just
-        # the iterable.
+        # the iterable.  For DICT_COMP the value expression can also reference
+        # the target and create an alias to the partially built dictionary.
         target_var = candidate.target_variable
         if target_var:
             if candidate.rule_id == RuleID.SET_COMP:
@@ -431,7 +445,10 @@ class SafetyAnalyzer:
                     (metadata.get("cond_node"), "condition"),
                 ]
             else:
-                reference_nodes = [(metadata.get("iterable_node"), "iterable")]
+                reference_nodes = [
+                    (metadata.get("iterable_node"), "iterable"),
+                    (metadata.get("value_node"), "value"),
+                ]
             for node, node_name in reference_nodes:
                 if node is not None and self._contains_name_load(node, target_var):
                     hazards.append(SafetyHazard(
@@ -528,6 +545,301 @@ class SafetyAnalyzer:
                     ),
                     lineno=candidate.lineno,
                 ))
+        elif candidate.rule_id == RuleID.DICT_COMP:
+            hazards.extend(self._check_dict_comp_specific_safety(candidate))
+
+        return hazards
+
+    def _check_dict_comp_specific_safety(
+        self, candidate: CandidatePattern
+    ) -> list[SafetyHazard]:
+        """Check DICT_COMP-specific semantic preconditions.
+
+        The accepted domain is deliberately narrow: the target must be a fresh
+        built-in empty dict, the loop variables must not rebind it, the iterable
+        must be a literal sequence of two-element sequences of hashable
+        constants, and the value expression must be exactly the loop value
+        variable.  Under those conditions iteration, unpacking, hashing, and
+        value evaluation cannot raise or run user code.
+
+        The target must also be dead after the loop and the loop variables must
+        not be observable outside it.  The loop mutates the initialized object
+        in place while the comprehension rebinds the name to a different
+        object, so any later load of the target (directly, through an alias, or
+        from a nested scope) would observe the identity change.
+        """
+        hazards: list[SafetyHazard] = []
+        metadata = candidate.metadata
+        target_var = candidate.target_variable
+        key_var = metadata.get("key_var")
+        val_var = metadata.get("val_var")
+        iterable_node = metadata.get("iterable_node")
+        value_node = metadata.get("value_node")
+        assign_node = metadata.get("assign_node")
+        for_node = metadata.get("for_node")
+        is_async = bool(metadata.get("is_async", False))
+
+        # Fail closed if the source-derived structure is not exactly what the
+        # analyzer is expected to provide.
+        if not (
+            isinstance(key_var, str)
+            and isinstance(val_var, str)
+            and isinstance(iterable_node, ast.AST)
+            and isinstance(value_node, ast.AST)
+            and isinstance(assign_node, ast.Assign)
+            and isinstance(for_node, (ast.For, ast.AsyncFor))
+        ):
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description=(
+                    "DICT_COMP metadata is incomplete or malformed; failing closed"
+                ),
+                lineno=candidate.lineno,
+            ))
+            return hazards
+
+        if not (
+            len(assign_node.targets) == 1
+            and isinstance(assign_node.targets[0], ast.Name)
+            and assign_node.targets[0].id == target_var
+        ):
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description="DICT_COMP target assignment does not match the claim",
+                lineno=candidate.lineno,
+            ))
+            return hazards
+
+        # The initialization must be the built-in empty dict literal.  A
+        # ``dict()`` call can be shadowed by a custom callable or mapping type,
+        # and a non-empty literal changes the initial contents.
+        init_value = assign_node.value
+        if not (
+            isinstance(init_value, ast.Dict)
+            and not init_value.keys
+            and not init_value.values
+        ):
+            hazards.append(SafetyHazard(
+                hazard_type="CUSTOM_MAPPING_SEMANTICS",
+                description=(
+                    "Dictionary initialization is not an empty built-in dict "
+                    "literal; a shadowed dict() call or custom mapping could be "
+                    "used and __setitem__ behavior cannot be preserved"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # The loop must be the recognized synchronous single-statement form.
+        if is_async:
+            hazards.append(SafetyHazard(
+                hazard_type="EXCEPTION_VISIBILITY",
+                description=(
+                    "Async iteration cannot be proven to complete without an "
+                    "exception; partial mutation would be observable"
+                ),
+                lineno=candidate.lineno,
+            ))
+            hazards.append(SafetyHazard(
+                hazard_type="PARTIAL_MUTATION",
+                description=(
+                    "Async iteration may raise after partial progress; the "
+                    "comprehension would not preserve the partial dictionary"
+                ),
+                lineno=candidate.lineno,
+            ))
+        if for_node.orelse:
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description="DICT_COMP loop has an else clause; failing closed",
+                lineno=candidate.lineno,
+            ))
+        if not (
+            isinstance(for_node.target, ast.Tuple)
+            and len(for_node.target.elts) == 2
+            and all(isinstance(elt, ast.Name) for elt in for_node.target.elts)
+        ):
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description="DICT_COMP loop target is not a key/value name tuple",
+                lineno=candidate.lineno,
+            ))
+            return hazards
+        target_names = tuple(
+            elt.id for elt in for_node.target.elts if isinstance(elt, ast.Name)
+        )
+        if target_names != (key_var, val_var):
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description="DICT_COMP loop variable metadata does not match source",
+                lineno=candidate.lineno,
+            ))
+            return hazards
+        if len(for_node.body) != 1:
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description="DICT_COMP loop body is not a single statement",
+                lineno=candidate.lineno,
+            ))
+            return hazards
+        body_stmt = for_node.body[0]
+        if not (
+            isinstance(body_stmt, ast.Assign)
+            and len(body_stmt.targets) == 1
+            and isinstance(body_stmt.targets[0], ast.Subscript)
+            and isinstance(body_stmt.targets[0].value, ast.Name)
+            and body_stmt.targets[0].value.id == target_var
+            and isinstance(body_stmt.targets[0].slice, ast.Name)
+            and body_stmt.targets[0].slice.id == key_var
+            and ast.dump(body_stmt.value, include_attributes=False)
+            == ast.dump(value_node, include_attributes=False)
+        ):
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description="DICT_COMP loop body does not match the claimed pattern",
+                lineno=candidate.lineno,
+            ))
+            return hazards
+
+        # The loop variables must not collide with each other or rebind the
+        # target.  ``for d, v in items: d[d] = v`` mutates the iterated value,
+        # not the initialized dictionary.
+        if key_var == val_var:
+            hazards.append(SafetyHazard(
+                hazard_type="ALIASING",
+                description=(
+                    f"Loop key and value variables are both '{key_var}'; "
+                    "the original loop rebinds the same name twice"
+                ),
+                lineno=candidate.lineno,
+            ))
+        for name in (key_var, val_var):
+            if name == target_var:
+                hazards.append(SafetyHazard(
+                    hazard_type="ALIASING",
+                    description=(
+                        f"Loop variable '{name}' rebinds the target dictionary; "
+                        "the initialized dictionary is not the object being mutated"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+
+        # A loop variable that shadows an existing binding changes the
+        # enclosing scope differently from a comprehension-local target.
+        if self._loop_vars_shadow_outer_binding(candidate, (key_var, val_var)):
+            hazards.append(SafetyHazard(
+                hazard_type="SCOPE_LEAK",
+                description=(
+                    f"Loop variables {(key_var, val_var)!r} shadow an existing "
+                    "binding in the enclosing scope; the comprehension would not "
+                    "rebind it"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # A nested function, lambda, or class anywhere in the enclosing lexical
+        # scope can read the loop variables or the target.  The loop binds
+        # key/value in the enclosing scope and mutates the target object in
+        # place; the comprehension binds its targets in an implicit scope and
+        # rebinds the target.  A closure defined before the loop is just as
+        # observable as one defined after it.
+        captured = self._names_captured_in_enclosing_scope(
+            candidate,
+            (key_var, val_var),
+            (key_var, val_var, target_var),
+        )
+        for name in (key_var, val_var, target_var):
+            if name in captured:
+                hazards.append(SafetyHazard(
+                    hazard_type="CLOSURE_CAPTURE",
+                    description=(
+                        f"Name '{name}' is captured by a nested scope in the "
+                        "enclosing scope; the loop's binding and mutation "
+                        "behavior would not be preserved"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+
+        # The target must be dead after the loop.  The loop mutates the
+        # initialized object in place while the comprehension rebinds the name
+        # to a different object.  Any load of the target outside the loop can
+        # observe that identity change, directly or through an alias such as
+        # ``id``, ``weakref.ref``, ``object.__repr__``, or a helper function.
+        loaded = self._names_loaded_outside_loop(
+            candidate,
+            (key_var, val_var),
+            (key_var, val_var, target_var),
+        )
+        for name in (key_var, val_var):
+            if name in loaded and name not in captured:
+                hazards.append(SafetyHazard(
+                    hazard_type="SCOPE_LEAK",
+                    description=(
+                        f"Loop variable '{name}' is read outside the loop in the "
+                        "enclosing scope; the comprehension would not bind it"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+        if target_var in loaded:
+            hazards.append(SafetyHazard(
+                hazard_type="ALIASING",
+                description=(
+                    f"Target '{target_var}' is read outside the loop; the "
+                    "comprehension rebinds it to a different object, so identity "
+                    "and aliasing observations would change"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # Iteration, unpacking, key hashing, and value evaluation must all be
+        # provably non-raising.  A bare name or call iterable may yield values
+        # and then raise, leaving the original dictionary partially populated
+        # while the comprehension target is never assigned.
+        if not self._is_safe_dict_comp_iterable(iterable_node):
+            hazards.append(SafetyHazard(
+                hazard_type="EXCEPTION_VISIBILITY",
+                description=(
+                    "Iterable is not a literal sequence of two-element sequences "
+                    "of hashable constants; iteration or unpacking may raise"
+                ),
+                lineno=candidate.lineno,
+            ))
+            hazards.append(SafetyHazard(
+                hazard_type="PARTIAL_MUTATION",
+                description=(
+                    "Target dictionary may remain partially populated if iteration "
+                    "raises before the comprehension assignment"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # The value expression must be exactly the loop value variable.  Any
+        # call, attribute, subscript, operator, or nested scope can raise, run
+        # user code, or observe the partially built dictionary.
+        if not self._is_safe_dict_comp_value(value_node, val_var):
+            hazards.append(SafetyHazard(
+                hazard_type="VALUE_EXPRESSION_PRESERVATION",
+                description=(
+                    "Value expression is not the bare loop value variable; its "
+                    "evaluation order, exceptions, or side effects may differ"
+                ),
+                lineno=candidate.lineno,
+            ))
+            hazards.append(SafetyHazard(
+                hazard_type="EXCEPTION_VISIBILITY",
+                description=(
+                    "Value expression may raise or run user code; the loop's "
+                    "partial mutation/exception behavior cannot be preserved"
+                ),
+                lineno=candidate.lineno,
+            ))
+            hazards.append(SafetyHazard(
+                hazard_type="PARTIAL_MUTATION",
+                description=(
+                    "Target dictionary may remain partially populated if value "
+                    "evaluation raises before the comprehension assignment"
+                ),
+                lineno=candidate.lineno,
+            ))
 
         return hazards
 
@@ -886,6 +1198,141 @@ class SafetyAnalyzer:
             return self._is_safe_literal_expression(node)
         return False
 
+    def _is_safe_dict_comp_iterable(self, node: ast.AST) -> bool:
+        """Return True for literal sequences of two-element literal pairs.
+
+        The loop unpacks each element into ``(key, value)``.  To prove that
+        iteration and unpacking cannot raise and that key hashing cannot run
+        user code, every element must be a two-element tuple or list display of
+        hashable constants.
+        """
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            return False
+        for element in node.elts:
+            if not isinstance(element, (ast.Tuple, ast.List)):
+                return False
+            if len(element.elts) != 2:
+                return False
+            if not all(
+                self._is_hashable_constant(elt) for elt in element.elts
+            ):
+                return False
+        return True
+
+    def _is_safe_dict_comp_value(self, node: ast.AST, val_var: str) -> bool:
+        """Return True only for a bare load of the loop value variable.
+
+        The value variable is bound from a literal two-element pair of hashable
+        constants, so a bare load cannot raise or run user code.  Any other
+        expression may invoke user-defined behavior or observe partial state.
+        """
+        return (
+            isinstance(node, ast.Name)
+            and node.id == val_var
+            and isinstance(node.ctx, ast.Load)
+        )
+
+    def _names_loaded_outside_loop(
+        self,
+        candidate: CandidatePattern,
+        loop_vars: tuple[str, ...],
+        names: tuple[str, ...],
+    ) -> set[str]:
+        """Return the names loaded in the enclosing scope outside the loop.
+
+        The loop binds its targets in the enclosing module/function/class scope
+        and mutates the initialized target object in place.  A comprehension
+        binds its targets in an implicit scope and rebinds the target.  Any load
+        of one of ``names`` elsewhere in the same lexical scope, including
+        nested functions, lambdas, and classes, can observe that difference.
+
+        The whole lexical scope is scanned, not just the statements textually
+        after the loop, because a sibling block (for example the statement after
+        an enclosing ``if``) can also read the names.  Without the exact source
+        the check fails closed by reporting every name.
+        """
+        source_code = getattr(candidate, "source_code", "")
+        loop_node = candidate.metadata.get("for_node")
+        if (
+            not isinstance(source_code, str)
+            or not source_code
+            or not isinstance(loop_node, ast.AST)
+        ):
+            return set(names)
+        located = self._locate_loop(source_code, loop_node, loop_vars)
+        if located is None:
+            return set(names)
+        scope, fresh_loop = located
+
+        loop_node_ids = {id(node) for node in ast.walk(fresh_loop)}
+        found: set[str] = set()
+        for node in ast.walk(scope):
+            if id(node) in loop_node_ids:
+                continue
+            if (
+                isinstance(node, ast.Name)
+                and node.id in names
+                and isinstance(node.ctx, (ast.Load, ast.Del))
+            ):
+                # ``del name`` observes whether the loop leaked the binding:
+                # the loop creates it, while a comprehension does not.
+                found.add(node.id)
+            elif isinstance(node, ast.AugAssign):
+                # ``d += x`` and friends both read and write the target even
+                # though the AST marks the name with a Store context.
+                target = node.target
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id in names
+                ):
+                    found.add(target.id)
+        return found
+
+    def _names_captured_in_enclosing_scope(
+        self,
+        candidate: CandidatePattern,
+        loop_vars: tuple[str, ...],
+        names: tuple[str, ...],
+    ) -> set[str]:
+        """Return names read by nested scopes in the candidate's lexical scope.
+
+        A nested function, lambda, or class defined anywhere in the enclosing
+        scope can capture the loop variables or the target.  The check is
+        deliberately conservative: a name is treated as captured when a nested
+        scope contains any load of it, even if that scope also binds the name
+        locally.  Without the exact source the check fails closed by reporting
+        every name.
+        """
+        source_code = getattr(candidate, "source_code", "")
+        loop_node = candidate.metadata.get("for_node")
+        if (
+            not isinstance(source_code, str)
+            or not source_code
+            or not isinstance(loop_node, ast.AST)
+        ):
+            return set(names)
+        located = self._locate_loop(source_code, loop_node, loop_vars)
+        if located is None:
+            return set(names)
+        scope, _fresh_loop = located
+
+        captured: set[str] = set()
+        for child in ast.iter_child_nodes(scope):
+            for nested in ast.walk(child):
+                if not isinstance(
+                    nested,
+                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+                ):
+                    continue
+                for node in ast.walk(nested):
+                    if (
+                        isinstance(node, ast.Name)
+                        and node.id in names
+                        and isinstance(node.ctx, ast.Load)
+                    ):
+                        captured.add(node.id)
+        return captured
+
     def _loop_var_shadows_outer_binding(
         self, candidate: CandidatePattern, loop_var: str
     ) -> bool:
@@ -901,6 +1348,19 @@ class SafetyAnalyzer:
         or class name, ``for`` target, ``with`` target, ``except`` name, or
         walrus target) counts.  Bindings in independent nested scopes do not.
         """
+        return self._loop_vars_shadow_outer_binding(candidate, (loop_var,))
+
+    def _loop_vars_shadow_outer_binding(
+        self, candidate: CandidatePattern, loop_vars: tuple[str, ...]
+    ) -> bool:
+        """Return True if any loop variable already has a binding in scope.
+
+        This is the tuple-target variant used by DICT_COMP.  The candidate loop
+        itself is excluded from the collected bindings, so a normal key/value
+        tuple target does not count as a pre-existing binding.
+        """
+        if not loop_vars:
+            return True
         source_code = getattr(candidate, "source_code", "")
         loop_node = candidate.metadata.get("for_node")
         if (
@@ -909,14 +1369,14 @@ class SafetyAnalyzer:
             or not isinstance(loop_node, ast.AST)
         ):
             # Without the exact source there is no way to establish that the
-            # name is unbound.  Fail closed.
+            # names are unbound.  Fail closed.
             return True
 
-        scope = self._enclosing_scope_for_loop(source_code, loop_node, loop_var)
+        scope = self._enclosing_scope_for_loop(source_code, loop_node, loop_vars)
         if scope is None:
             return True
-        bindings = self._collect_scope_bindings(scope, loop_node, loop_var)
-        return loop_var in bindings
+        bindings = self._collect_scope_bindings(scope, loop_node, loop_vars)
+        return bool(set(loop_vars) & bindings)
 
     def _loop_is_in_async_function(
         self, candidate: CandidatePattern, loop_var: str | None
@@ -934,9 +1394,30 @@ class SafetyAnalyzer:
         return isinstance(scope, ast.AsyncFunctionDef)
 
     def _enclosing_scope_for_loop(
-        self, source_code: str, loop_node: ast.AST, loop_var: str | None
+        self,
+        source_code: str,
+        loop_node: ast.AST,
+        loop_vars: str | tuple[str, ...] | None,
     ) -> ast.AST | None:
         """Find the nearest module/function/class scope containing the loop."""
+        located = self._locate_loop(source_code, loop_node, loop_vars)
+        return located[0] if located is not None else None
+
+    def _locate_loop(
+        self,
+        source_code: str,
+        loop_node: ast.AST,
+        loop_vars: str | tuple[str, ...] | None,
+    ) -> tuple[ast.AST, ast.AST] | None:
+        """Re-parse source and return ``(scope, loop_node)`` for the claim.
+
+        The returned nodes belong to the freshly parsed tree, so callers can
+        compare nodes by identity when scanning that same tree.  Returning
+        ``None`` fails closed when the loop cannot be located unambiguously.
+        """
+        names = self._normalize_loop_vars(loop_vars)
+        if not names:
+            return None
         try:
             tree = ast.parse(source_code)
         except Exception:  # noqa: BLE001 - malformed source fails closed
@@ -947,7 +1428,7 @@ class SafetyAnalyzer:
         if target_lineno is None:
             return None
 
-        result: ast.AST | None = None
+        result: tuple[ast.AST, ast.AST] | None = None
 
         def visit(node: ast.AST, scope: ast.AST) -> None:
             nonlocal result
@@ -957,10 +1438,9 @@ class SafetyAnalyzer:
                 isinstance(node, (ast.For, ast.AsyncFor))
                 and getattr(node, "lineno", None) == target_lineno
                 and getattr(node, "end_lineno", None) == target_end_lineno
-                and isinstance(node.target, ast.Name)
-                and node.target.id == loop_var
+                and self._target_binds_names(node.target, names)
             ):
-                result = scope
+                result = (scope, node)
                 return
             next_scope = node if isinstance(node, _SCOPE_NODES) else scope
             for child in ast.iter_child_nodes(node):
@@ -969,8 +1449,32 @@ class SafetyAnalyzer:
         visit(tree, tree)
         return result
 
+    @staticmethod
+    def _normalize_loop_vars(
+        loop_vars: str | tuple[str, ...] | None,
+    ) -> tuple[str, ...]:
+        """Normalize a loop-variable claim to a tuple of names."""
+        if isinstance(loop_vars, str):
+            return (loop_vars,)
+        if isinstance(loop_vars, tuple):
+            return tuple(name for name in loop_vars if isinstance(name, str))
+        return ()
+
+    @staticmethod
+    def _target_binds_names(target: ast.AST, names: tuple[str, ...]) -> bool:
+        """Return True when ``target`` binds every name in ``names``."""
+        bound = {
+            node.id
+            for node in ast.walk(target)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        }
+        return set(names) <= bound
+
     def _collect_scope_bindings(
-        self, scope: ast.AST, loop_node: ast.AST, loop_var: str
+        self,
+        scope: ast.AST,
+        loop_node: ast.AST,
+        loop_vars: str | tuple[str, ...],
     ) -> set[str]:
         """Collect names bound in ``scope`` outside the candidate loop target.
 
@@ -978,11 +1482,12 @@ class SafetyAnalyzer:
         separate scopes and are not descended into.  Walrus targets inside
         comprehensions bind the containing scope and are still collected.
         """
+        target_names = self._normalize_loop_vars(loop_vars)
         names: set[str] = set()
         if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
             self._add_argument_names(scope.args, names)
         for stmt in getattr(scope, "body", []):
-            self._collect_bindings(stmt, names, loop_node, loop_var)
+            self._collect_bindings(stmt, names, loop_node, target_names)
         return names
 
     def _add_argument_names(self, args: ast.arguments, names: set[str]) -> None:
@@ -1011,7 +1516,7 @@ class SafetyAnalyzer:
         node: ast.AST,
         names: set[str],
         loop_node: ast.AST,
-        loop_var: str,
+        loop_vars: tuple[str, ...],
     ) -> None:
         """Collect bindings in one scope, excluding the candidate loop target."""
         if isinstance(node, _NESTED_SCOPE_NODES):
@@ -1052,14 +1557,13 @@ class SafetyAnalyzer:
                 getattr(node, "lineno", None) == getattr(loop_node, "lineno", None)
                 and getattr(node, "end_lineno", None)
                 == getattr(loop_node, "end_lineno", None)
-                and isinstance(node.target, ast.Name)
-                and node.target.id == loop_var
+                and self._target_binds_names(node.target, loop_vars)
             )
             if not is_candidate:
                 self._add_target_names(node.target, names)
-            self._collect_bindings(node.iter, names, loop_node, loop_var)
+            self._collect_bindings(node.iter, names, loop_node, loop_vars)
             for child in (*node.body, *node.orelse):
-                self._collect_bindings(child, names, loop_node, loop_var)
+                self._collect_bindings(child, names, loop_node, loop_vars)
             return
 
         if isinstance(node, ast.Assign):
@@ -1098,4 +1602,4 @@ class SafetyAnalyzer:
                         names.add(pattern_node.rest)
 
         for child_node in ast.iter_child_nodes(node):
-            self._collect_bindings(child_node, names, loop_node, loop_var)
+            self._collect_bindings(child_node, names, loop_node, loop_vars)

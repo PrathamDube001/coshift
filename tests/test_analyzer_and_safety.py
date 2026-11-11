@@ -2,6 +2,8 @@
 
 import ast
 
+import pytest
+
 from kimiko.analyzer import CodeAnalyzer
 from kimiko.models import RuleID
 from kimiko.safety import SafetyAnalyzer
@@ -837,6 +839,41 @@ for k, v in items:
         c = candidates[0]
         assert c.metadata["is_async"] is True
 
+    def test_alias_statement_between_init_and_loop_is_rejected(self):
+        """The analyzer only pairs adjacent initialization and loop statements."""
+        source = """d1 = {}
+d2 = d1
+for k, v in items:
+    d1[k] = v"""
+        candidates = [
+            candidate
+            for candidate in CodeAnalyzer(source).find_candidates()
+            if candidate.rule_id == RuleID.DICT_COMP
+        ]
+        assert candidates == []
+
+    def test_non_empty_initial_dict_is_rejected(self):
+        source = """d = {"existing": 1}
+for k, v in items:
+    d[k] = v"""
+        candidates = [
+            candidate
+            for candidate in CodeAnalyzer(source).find_candidates()
+            if candidate.rule_id == RuleID.DICT_COMP
+        ]
+        assert candidates == []
+
+    def test_complex_key_is_rejected(self):
+        source = """d = {}
+for k, v in items:
+    d[k + 1] = v"""
+        candidates = [
+            candidate
+            for candidate in CodeAnalyzer(source).find_candidates()
+            if candidate.rule_id == RuleID.DICT_COMP
+        ]
+        assert candidates == []
+
 
 class TestAnalyzerAnyAllLoop:
     """Tests for ANY_ALL_LOOP pattern detection."""
@@ -1277,30 +1314,304 @@ class TestSetCompSemanticDifferences:
 
 
 class TestSafetyDictComp:
-    """Safety tests for DICT_COMP rule."""
+    """Safety tests for the narrow DICT_COMP accepted domain."""
 
-    def test_safe_dict_comp(self):
-        """Test safe dict comprehension."""
-        source = """d = {}
-for k, v in items:
-    d[k] = v * 2"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        safety = SafetyAnalyzer()
-        hazards = safety.check_candidate(candidates[0])
-        assert len(hazards) == 0
+    @staticmethod
+    def _hazards(source: str) -> list[str]:
+        candidates = [
+            candidate
+            for candidate in CodeAnalyzer(source).find_candidates()
+            if candidate.rule_id == RuleID.DICT_COMP
+        ]
+        assert candidates, f"No DICT_COMP candidate detected in {source!r}"
+        return [
+            hazard.hazard_type
+            for hazard in SafetyAnalyzer().check_candidate(candidates[0])
+        ]
 
-    def test_dict_comp_scope_leak(self):
+    def test_safe_literal_pairs(self):
+        """A literal pair sequence and a bare value variable are accepted."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2), (3, 4)]:\n    d[k] = v"
+        )
+        assert hazards == []
+
+    def test_safe_empty_literal(self):
+        """An empty literal iterable cannot raise during iteration."""
+        hazards = self._hazards("d = {}\nfor k, v in []:\n    d[k] = v")
+        assert hazards == []
+
+    def test_target_rebound_after_loop_is_accepted(self):
+        """Rebinding a dead target discards both objects and is accepted."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nd = None"
+        )
+        assert hazards == []
+
+    def test_target_used_after_loop_is_rejected(self):
+        """Any load of the target can observe the identity change."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nprint(d)"
+        )
+        assert "ALIASING" in hazards
+
+    def test_target_returned_is_rejected(self):
+        hazards = self._hazards(
+            "def f():\n"
+            "    d = {}\n"
+            "    for k, v in [(1, 2)]:\n"
+            "        d[k] = v\n"
+            "    return d"
+        )
+        assert "ALIASING" in hazards
+
+    def test_indirect_id_observation_is_rejected(self):
+        """An aliased id() observes identity just like a direct call."""
+        hazards = self._hazards(
+            "my_id = id\n"
+            "d = {}\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v\n"
+            "print(my_id(d))"
+        )
+        assert "ALIASING" in hazards
+
+    def test_weakref_observation_is_rejected(self):
+        hazards = self._hazards(
+            "import weakref\n"
+            "d = {}\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v\n"
+            "r = weakref.ref(d)"
+        )
+        assert "ALIASING" in hazards
+
+    def test_target_used_in_sibling_block_is_rejected(self):
+        """A use after the enclosing if is still a use after the loop."""
+        hazards = self._hazards(
+            "if cond:\n"
+            "    d = {}\n"
+            "    for k, v in [(1, 2)]:\n"
+            "        d[k] = v\n"
+            "print(d)"
+        )
+        assert "ALIASING" in hazards
+
+    def test_pre_existing_closure_capturing_key_is_rejected(self):
+        hazards = self._hazards(
+            "def f():\n"
+            "    return k\n"
+            "d = {}\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v"
+        )
+        assert "CLOSURE_CAPTURE" in hazards
+
+    def test_pre_existing_closure_capturing_value_is_rejected(self):
+        hazards = self._hazards(
+            "def f():\n"
+            "    return v\n"
+            "d = {}\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v"
+        )
+        assert "CLOSURE_CAPTURE" in hazards
+
+    def test_pre_existing_closure_capturing_target_is_rejected(self):
+        hazards = self._hazards(
+            "def f():\n"
+            "    return d\n"
+            "d = {}\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v"
+        )
+        assert "CLOSURE_CAPTURE" in hazards
+        assert "ALIASING" in hazards
+
+    def test_key_used_in_sibling_block_is_rejected(self):
+        """A loop variable used after the enclosing if still leaks."""
+        hazards = self._hazards(
+            "if cond:\n"
+            "    d = {}\n"
+            "    for k, v in [(1, 2)]:\n"
+            "        d[k] = v\n"
+            "print(k)"
+        )
+        assert "SCOPE_LEAK" in hazards
+
+    @pytest.mark.parametrize("name", ["k", "v"])
+    def test_deleting_leaked_loop_variable_is_rejected(self, name):
+        """``del k`` succeeds only because the loop leaked the binding."""
+        hazards = self._hazards(
+            f"d = {{}}\nfor k, v in [(1, 2)]:\n    d[k] = v\ndel {name}"
+        )
+        assert "SCOPE_LEAK" in hazards
+
+    @pytest.mark.parametrize("name", ["k", "v"])
+    def test_augmented_assignment_to_leaked_loop_variable_is_rejected(self, name):
+        hazards = self._hazards(
+            f"d = {{}}\nfor k, v in [(1, 2)]:\n    d[k] = v\n{name} += 1"
+        )
+        assert "SCOPE_LEAK" in hazards
+
+    def test_unknown_iterable_is_rejected(self):
+        """A bare name may be a custom iterator that raises mid-iteration."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in items:\n    d[k] = v"
+        )
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_call_iterable_is_rejected(self):
+        """A call may raise after yielding some values."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in get_items():\n    d[k] = v"
+        )
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_non_pair_iterable_is_rejected(self):
+        """Elements must be two-element sequences so unpacking cannot raise."""
+        for iterable in ("[1, 2]", "['ab']", "[()]", "[(1, 2, 3)]"):
+            hazards = self._hazards(
+                f"d = {{}}\nfor k, v in {iterable}:\n    d[k] = v"
+            )
+            assert "EXCEPTION_VISIBILITY" in hazards, iterable
+            assert "PARTIAL_MUTATION" in hazards, iterable
+
+    def test_unhashable_key_is_rejected(self):
+        """Keys must be hashable constants so insertion cannot raise."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [([1], 2)]:\n    d[k] = v"
+        )
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_value_call_is_rejected(self):
+        """A call value can raise after the loop partially populated the dict."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = risky(v)"
+        )
+        assert "VALUE_EXPRESSION_PRESERVATION" in hazards
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_value_operator_is_rejected(self):
+        """Even arithmetic may invoke user code for a non-literal value."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v * 2"
+        )
+        assert "VALUE_EXPRESSION_PRESERVATION" in hazards
+
+    def test_value_attribute_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v.real"
+        )
+        assert "VALUE_EXPRESSION_PRESERVATION" in hazards
+
+    def test_value_subscript_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v[0]"
+        )
+        assert "VALUE_EXPRESSION_PRESERVATION" in hazards
+
+    def test_dict_constructor_initialization_is_rejected(self):
+        """dict() may be shadowed by a custom mapping or callable."""
+        hazards = self._hazards(
+            "d = dict()\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        )
+        assert "CUSTOM_MAPPING_SEMANTICS" in hazards
+
+    def test_shadowed_dict_constructor_is_rejected(self):
+        hazards = self._hazards(
+            "dict = make_custom_mapping\n"
+            "d = dict()\n"
+            "for k, v in [(1, 2)]:\n"
+            "    d[k] = v"
+        )
+        assert "CUSTOM_MAPPING_SEMANTICS" in hazards
+
+    def test_loop_key_rebinding_target_is_rejected(self):
+        """for d, v in items: d[d] = v does not mutate the initialized dict."""
+        hazards = self._hazards(
+            "d = {}\nfor d, v in [(1, 2)]:\n    d[d] = v"
+        )
+        assert "ALIASING" in hazards
+
+    def test_loop_value_rebinding_target_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, d in [(1, 2)]:\n    d[k] = d"
+        )
+        assert "ALIASING" in hazards
+        assert "SELF_REFERENCE" in hazards
+
+    def test_duplicate_loop_variable_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, k in [(1, 2)]:\n    d[k] = k"
+        )
+        assert "ALIASING" in hazards
+
+    def test_value_self_reference_is_rejected(self):
+        """Referencing the target in the value aliases the partial dict."""
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = (v, d)"
+        )
+        assert "SELF_REFERENCE" in hazards
+        assert "VALUE_EXPRESSION_PRESERVATION" in hazards
+
+    def test_iterable_self_reference_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, v in d:\n    d[k] = v"
+        )
+        assert "SELF_REFERENCE" in hazards
+
+    def test_key_scope_leak_is_rejected(self):
         """Test SCOPE_LEAK with dict comprehension."""
-        source = """d = {}
-for k, v in items:
-    d[k] = v
-print(k)"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        safety = SafetyAnalyzer()
-        hazards = safety.check_candidate(candidates[0])
-        assert any(h.hazard_type == "SCOPE_LEAK" for h in hazards)
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nprint(k)"
+        )
+        assert "SCOPE_LEAK" in hazards
+
+    def test_value_scope_leak_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nprint(v)"
+        )
+        assert "SCOPE_LEAK" in hazards
+
+    def test_key_shadowing_is_rejected(self):
+        hazards = self._hazards(
+            "k = 99\nd = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        )
+        assert "SCOPE_LEAK" in hazards
+
+    def test_value_shadowing_is_rejected(self):
+        hazards = self._hazards(
+            "v = 99\nd = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        )
+        assert "SCOPE_LEAK" in hazards
+
+    def test_closure_capture_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\n"
+            "f = lambda: (k, v)"
+        )
+        assert "CLOSURE_CAPTURE" in hazards
+
+    def test_identity_observation_is_rejected(self):
+        hazards = self._hazards(
+            "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v\nprint(id(d))"
+        )
+        assert "ALIASING" in hazards
+
+    def test_async_loop_is_rejected(self):
+        hazards = self._hazards(
+            "async def f():\n"
+            "    d = {}\n"
+            "    async for k, v in [(1, 2)]:\n"
+            "        d[k] = v"
+        )
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
 
 
 class TestSafetyAnyAllLoop:

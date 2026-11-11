@@ -4,11 +4,11 @@ This directory contains small, analysis-only examples. They are not executed by
 the automated test suite and are not claims that a transformation is safe or
 enabled.
 
-`LOOP_TO_COMP`, `LIST_TO_SET_IN`, and `SET_COMP` are production-qualified and
-enabled by default within their narrow domains. The other four transformation
-rules remain quarantined, so their examples can demonstrate candidate detection
-and blocking behavior but cannot produce an applicable transformation through
-the public gate.
+`LOOP_TO_COMP`, `LIST_TO_SET_IN`, `SET_COMP`, and `DICT_COMP` are
+production-qualified and enabled by default within their narrow domains. The
+other three transformation rules remain quarantined, so their examples can
+demonstrate candidate detection and blocking behavior but cannot produce an
+applicable transformation through the public gate.
 
 Try an example from the repository root:
 

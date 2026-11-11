@@ -1,8 +1,9 @@
 """Tests for the conservative transformer boundary and source editing.
 
-``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and ``SET_COMP`` are production-qualified
-and enabled by default; the other four production rules remain quarantined and
-blocked under the production default policy.  Tests use a narrowly scoped
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, and ``DICT_COMP`` are
+production-qualified and enabled by default; the other three production rules
+remain quarantined and blocked under the production default policy.  Tests use a
+narrowly scoped
 test-only policy where necessary to exercise evidence attachment; private pure
 renderers and the exact source-edit utility are tested directly so
 implementation regressions are still visible.
@@ -166,11 +167,6 @@ class TestPublicTransformationBoundary:
                 "s = set()\nfor x in items:\n    s.add(x)",
                 PolicyStatus.ALLOWED,
             ),
-            (
-                RuleID.DICT_COMP,
-                "d = {}\nfor k, v in items:\n    d[k] = v",
-                PolicyStatus.RULE_QUARANTINED,
-            ),
         ],
     )
     def test_transform_candidate_is_blocked_for_every_rule(
@@ -188,6 +184,21 @@ class TestPublicTransformationBoundary:
         candidate = candidate_for(source, RuleID.SET_COMP)
         transformed = make_test_transformer().transform_candidate(candidate)
         assert transformed == "s = {1 for x in [1, 2, 3]}"
+
+    def test_transform_candidate_allows_safe_dict_comp_by_default(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        candidate = candidate_for(source, RuleID.DICT_COMP)
+        transformed = make_test_transformer().transform_candidate(candidate)
+        assert transformed == "d = {k: v for k, v in [(1, 2)]}"
+
+    def test_transform_candidate_blocks_unsafe_dict_comp(self):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        candidate = candidate_for(source, RuleID.DICT_COMP)
+        with pytest.raises(PolicyViolation) as exc_info:
+            make_test_transformer().transform_candidate(candidate)
+        assert exc_info.value.decision.allowed is False
+        assert exc_info.value.decision.status is PolicyStatus.ALLOWED
+        assert "safety" in exc_info.value.decision.reason.lower()
 
     def test_transform_candidate_requires_exact_source(self):
         candidate = candidate_for(

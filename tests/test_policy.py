@@ -1,8 +1,8 @@
 """Tests for the central deny-by-default policy gate.
 
-``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and ``SET_COMP`` are production-qualified
-and enabled by default; the other four registered rules remain quarantined.
-These tests prove
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, and ``DICT_COMP`` are
+production-qualified and enabled by default; the other three registered rules
+remain quarantined. These tests prove
 that mutable proposal fields cannot authorize application and that direct
 library entry points cannot bypass the gate.
 """
@@ -72,7 +72,12 @@ class TestRulePolicy:
     """Rule enablement and verification-mode decisions."""
 
     def test_default_policy_enables_only_qualified_rules(self):
-        qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+        qualified = {
+            RuleID.LOOP_TO_COMP,
+            RuleID.LIST_TO_SET_IN,
+            RuleID.SET_COMP,
+            RuleID.DICT_COMP,
+        }
         policy = RulePolicy.default()
         for rule_id in RuleID:
             decision = policy.evaluate_rule(rule_id)
@@ -85,7 +90,12 @@ class TestRulePolicy:
                 assert decision.status is PolicyStatus.RULE_QUARANTINED
 
     def test_only_qualified_rules_are_stable(self):
-        qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+        qualified = {
+            RuleID.LOOP_TO_COMP,
+            RuleID.LIST_TO_SET_IN,
+            RuleID.SET_COMP,
+            RuleID.DICT_COMP,
+        }
         for rule_id in RuleID:
             spec = RULE_SPECS[rule_id]
             if rule_id in qualified:
@@ -96,8 +106,8 @@ class TestRulePolicy:
                 assert spec.default_enabled is False
 
     def test_explicitly_requesting_a_quarantined_rule_is_rejected(self):
-        policy = RulePolicy(enabled_rules=frozenset({RuleID.DICT_COMP}))
-        decision = policy.evaluate_rule(RuleID.DICT_COMP)
+        policy = RulePolicy(enabled_rules=frozenset({RuleID.DICT_GET}))
+        decision = policy.evaluate_rule(RuleID.DICT_GET)
         assert decision.allowed is False
         assert decision.status is PolicyStatus.RULE_QUARANTINED
         assert "quarantined" in decision.reason.lower()
@@ -118,7 +128,7 @@ class TestRulePolicy:
 
     def test_quarantined_rule_prevents_verification_before_mode_checks(self):
         decision = RulePolicy.default().evaluate_verification(
-            RuleID.DICT_COMP, VerificationMode.DYNAMIC
+            RuleID.DICT_GET, VerificationMode.DYNAMIC
         )
         assert decision.allowed is False
         assert decision.status is PolicyStatus.RULE_QUARANTINED
@@ -156,14 +166,14 @@ class TestApplicationPolicy:
         assert decision.status is PolicyStatus.INSUFFICIENT_EVIDENCE
 
     def test_sealed_evidence_cannot_override_quarantine(self):
-        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
         candidate = CodeAnalyzer(source).find_candidates()[0]
         proposal = OptimizationProposal(
             rule_id=candidate.rule_id,
             description="test",
             lineno=candidate.lineno,
             original_code=candidate.original_code,
-            transformed_code="d = {k: v for k, v in items}",
+            transformed_code="val = d.get(key, 0)",
             is_safe=True,
             hazards=[],
             verified=True,
@@ -215,9 +225,9 @@ class TestPolicyEnforcementBoundaries:
         assert exc_info.value.decision.status is PolicyStatus.RULE_QUARANTINED
 
     def test_quarantined_transformer_cannot_transform_candidate(self):
-        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
         candidate = CodeAnalyzer(source).find_candidates()[0]
-        policy = RulePolicy(enabled_rules=frozenset({RuleID.DICT_COMP}))
+        policy = RulePolicy(enabled_rules=frozenset({RuleID.DICT_GET}))
         transformer = CodeTransformer(policy=policy)
         with pytest.raises(PolicyViolation) as exc_info:
             transformer.transform_candidate(candidate)
