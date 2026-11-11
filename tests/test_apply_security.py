@@ -2,8 +2,9 @@
 
 These tests combine real analyzer/transformer/verifier paths with narrowly
 scoped test-only policies and targeted patched transform outputs to isolate
-individual apply security checks. ``LIST_TO_SET_IN`` is production-qualified and
-enabled by default; the other six rules remain quarantined and default-deny.
+individual apply security checks. ``LIST_TO_SET_IN`` and ``SET_COMP`` are
+production-qualified and enabled by default; the other five rules remain
+quarantined and default-deny.
 """
 
 from __future__ import annotations

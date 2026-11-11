@@ -81,8 +81,9 @@ not optional just because dynamic verification is currently deferred.
 ## Engineering Rules
 
 1. **Preserve conservative behavior.** Uncertainty must block a transformation,
-   not enable it. Only `LIST_TO_SET_IN` is production-qualified and enabled by
-   default; the other six current rules remain quarantined and default-disabled.
+   not enable it. Only `LIST_TO_SET_IN` and `SET_COMP` are production-qualified
+   and enabled by default; the other five current rules remain quarantined and
+   default-disabled.
 2. **Never execute analyzed source.** Do not add `exec()`, `eval()`, dynamic
    imports, subprocess execution, or an isolation runner to the normal analysis
    path.

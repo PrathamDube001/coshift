@@ -1,10 +1,10 @@
 """Tests for the conservative transformer boundary and source editing.
 
-``LIST_TO_SET_IN`` is production-qualified and enabled by default; the other
-six production rules remain quarantined and blocked under the production
-default policy.  Tests use a narrowly scoped test-only policy where necessary
-to exercise evidence attachment; private pure renderers and the exact
-source-edit utility are tested directly so implementation regressions are
+``LIST_TO_SET_IN`` and ``SET_COMP`` are production-qualified and enabled by
+default; the other five production rules remain quarantined and blocked under
+the production default policy.  Tests use a narrowly scoped test-only policy
+where necessary to exercise evidence attachment; private pure renderers and the
+exact source-edit utility are tested directly so implementation regressions are
 still visible.
 """
 
@@ -169,7 +169,7 @@ class TestPublicTransformationBoundary:
             (
                 RuleID.SET_COMP,
                 "s = set()\nfor x in items:\n    s.add(x)",
-                PolicyStatus.RULE_QUARANTINED,
+                PolicyStatus.ALLOWED,
             ),
             (
                 RuleID.DICT_COMP,
@@ -187,6 +187,12 @@ class TestPublicTransformationBoundary:
             transformer.transform_candidate(candidate)
         assert exc_info.value.decision.allowed is False
         assert exc_info.value.decision.status is expected_status
+
+    def test_transform_candidate_allows_safe_set_comp_by_default(self):
+        source = "s = set()\nfor x in [1, 2, 3]:\n    s.add(1)"
+        candidate = candidate_for(source, RuleID.SET_COMP)
+        transformed = make_test_transformer().transform_candidate(candidate)
+        assert transformed == "s = {1 for x in [1, 2, 3]}"
 
     def test_transform_candidate_requires_exact_source(self):
         candidate = candidate_for(

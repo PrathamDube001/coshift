@@ -358,26 +358,39 @@ class SafetyAnalyzer:
                     lineno=candidate.lineno,
                 ))
 
-        # SELF_REFERENCE: Check if target_variable is referenced in iterable
+        # SELF_REFERENCE: Check if target_variable is referenced anywhere a
+        # comprehension evaluates after rebinding the target.  For SET_COMP
+        # that includes the element and the optional filter condition, not just
+        # the iterable.
         target_var = candidate.target_variable
         if target_var:
-            iterable_node = metadata.get("iterable_node")
-            if iterable_node and self._contains_name_load(iterable_node, target_var):
-                hazards.append(SafetyHazard(
-                    hazard_type="SELF_REFERENCE",
-                    description=(
-                        f"Target '{target_var}' is referenced in iterable; "
-                        "comprehension would change semantics"
-                    ),
-                    lineno=candidate.lineno,
-                ))
+            if candidate.rule_id == RuleID.SET_COMP:
+                reference_nodes = [
+                    (metadata.get("iterable_node"), "iterable"),
+                    (metadata.get("elt_node"), "element"),
+                    (metadata.get("cond_node"), "condition"),
+                ]
+            else:
+                reference_nodes = [(metadata.get("iterable_node"), "iterable")]
+            for node, node_name in reference_nodes:
+                if node is not None and self._contains_name_load(node, target_var):
+                    hazards.append(SafetyHazard(
+                        hazard_type="SELF_REFERENCE",
+                        description=(
+                            f"Target '{target_var}' is referenced in {node_name}; "
+                            "comprehension would change semantics"
+                        ),
+                        lineno=candidate.lineno,
+                    ))
 
-        # SIDE_EFFECT_HAZARD: Check for yield/await/namedexpr in element (for set comp)
-        # For dict comp, we don't have an element node, so skip
+        # The remaining checks need the set-comprehension element node.  Dict
+        # comprehension has no element expression in the current implementation.
         if candidate.rule_id == RuleID.SET_COMP:
             elt_node = metadata.get("elt_node")
             cond_node = metadata.get("cond_node")
             iterable_node = metadata.get("iterable_node")
+
+            # SIDE_EFFECT_HAZARD: yield/await/walrus or iterable mutation.
             for node, node_name in [(elt_node, "element"), (cond_node, "condition")]:
                 if node:
                     if self._contains_yield_await_namedexpr(node):
@@ -390,13 +403,71 @@ class SafetyAnalyzer:
                             lineno=candidate.lineno,
                         ))
                     if iterable_node and self._calls_method_on(
-                    node, iterable_node, _MUTATING_METHODS
-                ):
+                        node, iterable_node, _MUTATING_METHODS
+                    ):
                         hazards.append(SafetyHazard(
                             hazard_type="SIDE_EFFECT_HAZARD",
                             description=f"{node_name} mutates the iterable being iterated over",
                             lineno=candidate.lineno,
                         ))
+
+            # UNHASHABLE_ELEMENT: set.add() raises for an unhashable value.  The
+            # loop may already have inserted earlier elements when that happens,
+            # while the comprehension never assigns the target.  Only a provably
+            # hashable constant avoids this observable difference.
+            if elt_node is not None and not self._is_hashable_constant(elt_node):
+                hazards.append(SafetyHazard(
+                    hazard_type="UNHASHABLE_ELEMENT",
+                    description=(
+                        "Element expression is not a provably hashable constant; "
+                        "set insertion may raise and leave different partial state"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+
+            # A bare name (or any non-literal) condition can raise
+            # NameError/UnboundLocalError before the comprehension assigns the
+            # target.  Only a literal condition that cannot load names or run
+            # user code is accepted.
+            unsafe_condition = (
+                cond_node is not None
+                and not self._is_safe_literal_expression(cond_node)
+            )
+
+            # A bare-name iterable may be a custom iterator that yields some
+            # values and then raises.  Only literal containers of safe literals
+            # have statically establishable iteration behavior.  Async iteration
+            # cannot be proven safe from any literal in the accepted syntax.
+            is_async = bool(metadata.get("is_async", False))
+            unsafe_iterable = iterable_node is not None and (
+                is_async or not self._is_safe_literal_iterable(iterable_node)
+            )
+
+            # Any expression that can raise or perform observable work makes the
+            # original loop's partial-progress behavior visible.  A comprehension
+            # assigns the target only after the whole iteration completes, so these
+            # cases cannot be treated as equivalent without stronger proof.
+            risky_nodes = [iterable_node, elt_node, cond_node]
+            if unsafe_condition or unsafe_iterable or any(
+                node is not None and self._contains_call_or_risky_expression(node)
+                for node in risky_nodes
+            ):
+                hazards.append(SafetyHazard(
+                    hazard_type="EXCEPTION_VISIBILITY",
+                    description=(
+                        "Candidate expressions may raise or cause observable work; "
+                        "the loop's partial mutation/exception behavior cannot be preserved"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+                hazards.append(SafetyHazard(
+                    hazard_type="PARTIAL_MUTATION",
+                    description=(
+                        "Target set may remain partially populated if evaluation raises "
+                        "before the comprehension assignment"
+                    ),
+                    lineno=candidate.lineno,
+                ))
 
         return hazards
 
@@ -714,4 +785,43 @@ class SafetyAnalyzer:
             return True
         if isinstance(node, ast.Tuple):
             return all(self._is_hashable_constant(e) for e in node.elts)
+        return False
+
+    def _is_safe_literal_expression(self, node: ast.AST) -> bool:
+        """Return True for literals that cannot raise or run user code.
+
+        Name loads can raise ``NameError``/``UnboundLocalError`` and calls or
+        operators can run user code, so only displays of safe literals are
+        accepted.  Set elements and dict keys must additionally be provably
+        hashable constants so their display cannot raise while hashing.
+        """
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return all(self._is_safe_literal_expression(elt) for elt in node.elts)
+        if isinstance(node, ast.Set):
+            return all(self._is_hashable_constant(elt) for elt in node.elts)
+        if isinstance(node, ast.Dict):
+            return (
+                all(
+                    key is not None and self._is_hashable_constant(key)
+                    for key in node.keys
+                )
+                and all(
+                    self._is_safe_literal_expression(value)
+                    for value in node.values
+                )
+            )
+        return False
+
+    def _is_safe_literal_iterable(self, node: ast.AST) -> bool:
+        """Return True for literals whose iteration cannot raise.
+
+        String/bytes constants and displays of safe literals iterate without
+        loading names, hashing user values, or running user code.
+        """
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, bytes))
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            return self._is_safe_literal_expression(node)
         return False

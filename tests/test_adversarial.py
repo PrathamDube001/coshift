@@ -178,11 +178,12 @@ class TestForgedTrustInputs:
         assert verified is False
         assert "element" in notes.lower()
 
-    def test_only_list_to_set_in_is_promoted(self):
+    def test_only_qualified_rules_are_promoted(self):
+        qualified = {RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
         assert len(RULE_SPECS) == len(RuleID)
         for rule_id in RuleID:
             spec = RULE_SPECS[rule_id]
-            if rule_id is RuleID.LIST_TO_SET_IN:
+            if rule_id in qualified:
                 assert spec.maturity.value == "stable"
                 assert spec.default_enabled is True
             else:

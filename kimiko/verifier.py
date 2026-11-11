@@ -990,6 +990,39 @@ class EquivalenceVerifier:
         expected_async = 1 if metadata.get("is_async", False) else 0
         if generator.is_async != expected_async:
             return False, "Set-comprehension async loop mode mismatch"
+        if generator.is_async:
+            return False, (
+                "Async set-comprehension iteration cannot be statically proven safe"
+            )
+
+        # A comprehension evaluates its element and filters after rebinding the
+        # target, so any reference to the target there changes the original
+        # loop's semantics.  Enforce this against the proposed transformation
+        # independently of the analyzer's hazard list.
+        target_var = candidate.target_variable
+        if target_var:
+            if self._contains_name_load(value.elt, target_var):
+                return False, (
+                    "Set-comprehension element references the target variable"
+                )
+            for if_clause in generator.ifs:
+                if self._contains_name_load(if_clause, target_var):
+                    return False, (
+                        "Set-comprehension filter condition references the "
+                        "target variable"
+                    )
+
+        # A non-literal iterable or condition can raise after partial progress
+        # in the original loop but before the comprehension assigns the target.
+        # Reject anything whose evaluation cannot be established from syntax.
+        if not self._is_safe_literal_iterable(generator.iter):
+            return False, (
+                "Set-comprehension iterable is not a statically safe literal"
+            )
+        if generator.ifs and not self._is_safe_literal_expression(generator.ifs[0]):
+            return False, (
+                "Set-comprehension filter condition is not a statically safe literal"
+            )
 
         return True, "SET_COMP structure verified"
 
@@ -1182,6 +1215,54 @@ class EquivalenceVerifier:
             return False, "Comparators must be identical"
 
         return True, "IDENTITY_COMPARE structure verified"
+
+    def _contains_name_load(self, node: ast.AST, name: str) -> bool:
+        """Return True when ``node`` loads ``name`` anywhere in its subtree."""
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Name)
+                and child.id == name
+                and isinstance(child.ctx, ast.Load)
+            ):
+                return True
+        return False
+
+    def _is_hashable_constant(self, node: ast.AST) -> bool:
+        """Return True for constants and tuples of constants (all hashable)."""
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.Tuple):
+            return all(self._is_hashable_constant(elt) for elt in node.elts)
+        return False
+
+    def _is_safe_literal_expression(self, node: ast.AST) -> bool:
+        """Return True for literals that cannot raise or run user code."""
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return all(self._is_safe_literal_expression(elt) for elt in node.elts)
+        if isinstance(node, ast.Set):
+            return all(self._is_hashable_constant(elt) for elt in node.elts)
+        if isinstance(node, ast.Dict):
+            return (
+                all(
+                    key is not None and self._is_hashable_constant(key)
+                    for key in node.keys
+                )
+                and all(
+                    self._is_safe_literal_expression(value)
+                    for value in node.values
+                )
+            )
+        return False
+
+    def _is_safe_literal_iterable(self, node: ast.AST) -> bool:
+        """Return True for literals whose iteration cannot raise."""
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, bytes))
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            return self._is_safe_literal_expression(node)
+        return False
 
     def _nodes_equivalent(self, node1: ast.AST | None, node2: ast.AST | None) -> bool:
         """Return True when two AST nodes are structurally equivalent."""

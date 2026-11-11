@@ -857,15 +857,41 @@ class TestSafetySetComp:
     """Safety tests for SET_COMP rule."""
 
     def test_safe_set_comp(self):
-        """Test safe set comprehension."""
+        """A hashable literal element with a literal iterable stays safe."""
         source = """s = set()
-for x in items:
-    s.add(x * 2)"""
+for x in [1, 2, 3]:
+    s.add((1, 2))"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
         assert len(hazards) == 0
+
+    def test_safe_set_comp_with_literal_condition(self):
+        """A literal filter condition cannot raise, so it stays safe."""
+        source = """s = set()
+for x in [1, 2, 3]:
+    if True:
+        s.add(1)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        assert len(hazards) == 0
+
+    def test_safe_set_comp_literal_iterables(self):
+        """Literal iterables whose iteration cannot raise stay accepted."""
+        sources = [
+            's = set()\nfor x in "abc":\n    s.add(1)',
+            "s = set()\nfor x in (1, 2, 3):\n    s.add(1)",
+            "s = set()\nfor x in {1, 2, 3}:\n    s.add(1)",
+            "s = set()\nfor x in {'a': 1}:\n    s.add(1)",
+        ]
+        safety = SafetyAnalyzer()
+        for source in sources:
+            candidates = CodeAnalyzer(source).find_candidates()
+            assert candidates, source
+            assert safety.check_candidate(candidates[0]) == [], source
 
     def test_set_comp_scope_leak(self):
         """Test SCOPE_LEAK with set comprehension."""
@@ -889,6 +915,198 @@ for x in s:
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
         assert any(h.hazard_type == "SELF_REFERENCE" for h in hazards)
+
+    def test_set_comp_element_self_reference(self):
+        """Element expressions that read the growing target are rejected."""
+        source = """s = set()
+for x in [1, 2, 3]:
+    s.add(len(s))"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        assert any(h.hazard_type == "SELF_REFERENCE" for h in hazards)
+
+    def test_set_comp_condition_self_reference(self):
+        """Filter conditions that read the growing target are rejected."""
+        source = """s = set()
+for x in [1, 2, 3]:
+    if x not in s:
+        s.add(x)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        assert any(h.hazard_type == "SELF_REFERENCE" for h in hazards)
+
+    def test_set_comp_unhashable_element(self):
+        """Elements not provably hashable can leave different partial state."""
+        source = """s = set()
+for x in [[1], [2]]:
+    s.add(x)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        assert any(h.hazard_type == "UNHASHABLE_ELEMENT" for h in hazards)
+
+    def test_set_comp_later_exception_after_partial_mutation(self):
+        """A raising element after earlier inserts is not equivalent."""
+        source = """s = set()
+for x in [1, 2, 3]:
+    s.add(risky(x))"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        hazard_types = {h.hazard_type for h in hazards}
+        assert "EXCEPTION_VISIBILITY" in hazard_types
+        assert "PARTIAL_MUTATION" in hazard_types
+
+    def test_set_comp_raising_iterable(self):
+        """A call iterable that can raise after partial progress is rejected."""
+        source = """s = set()
+for x in gen():
+    s.add(1)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        hazard_types = {h.hazard_type for h in hazards}
+        assert "EXCEPTION_VISIBILITY" in hazard_types
+        assert "PARTIAL_MUTATION" in hazard_types
+
+    def test_set_comp_raising_condition(self):
+        """A call condition that can raise after partial progress is rejected."""
+        source = """s = set()
+for x in [1, 2, 3]:
+    if check(x):
+        s.add(1)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        hazard_types = {h.hazard_type for h in hazards}
+        assert "EXCEPTION_VISIBILITY" in hazard_types
+        assert "PARTIAL_MUTATION" in hazard_types
+
+    def test_set_comp_plain_name_condition_rejected(self):
+        """A plain-name condition can raise before the target is assigned."""
+        source = """s = set()
+for x in [1, 2, 3]:
+    if missing_flag:
+        s.add(1)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        hazard_types = {h.hazard_type for h in hazards}
+        assert "EXCEPTION_VISIBILITY" in hazard_types
+        assert "PARTIAL_MUTATION" in hazard_types
+
+    def test_set_comp_bare_name_iterable_rejected(self):
+        """A bare-name iterable may be a custom iterator that raises."""
+        source = """s = set()
+for x in items:
+    s.add(1)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        hazard_types = {h.hazard_type for h in hazards}
+        assert "EXCEPTION_VISIBILITY" in hazard_types
+        assert "PARTIAL_MUTATION" in hazard_types
+
+    def test_set_comp_async_iterable_rejected(self):
+        """Async iteration cannot be proven safe from a literal iterable."""
+        source = """async def f():
+    s = set()
+    async for x in [1, 2, 3]:
+        s.add(1)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        safety = SafetyAnalyzer()
+        hazards = safety.check_candidate(candidates[0])
+        hazard_types = {h.hazard_type for h in hazards}
+        assert "EXCEPTION_VISIBILITY" in hazard_types
+        assert "PARTIAL_MUTATION" in hazard_types
+
+    def test_set_comp_alias_breaks_detection(self):
+        """An intervening alias assignment prevents the candidate entirely."""
+        source = """alias = set()
+s = alias
+for x in [1, 2, 3]:
+    s.add(x)"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert not any(c.rule_id == RuleID.SET_COMP for c in candidates)
+
+
+class TestSetCompSemanticDifferences:
+    """Controlled probes showing why the remaining patterns are rejected.
+
+    These hand-written snippets demonstrate the target-binding difference that
+    the safety checks prevent; they are not generated or executed by the tool.
+    """
+
+    def test_plain_name_condition_target_state_after_exception(self):
+        """The loop leaves the target bound; the comprehension does not."""
+        missing_flag = True
+        del missing_flag
+
+        def loop_form():
+            s = set()
+            try:
+                for x in [1, 2, 3]:
+                    if missing_flag:
+                        s.add(1)
+            except NameError:
+                pass
+            return s
+
+        def comprehension_form():
+            try:
+                s = {1 for x in [1, 2, 3] if missing_flag}
+            except NameError:
+                pass
+            try:
+                return s
+            except UnboundLocalError:
+                return "UNBOUND"
+
+        assert loop_form() == set()
+        assert comprehension_form() == "UNBOUND"
+
+    def test_bare_name_iterable_target_state_after_exception(self):
+        """A raising custom iterator leaves the loop's target partially filled."""
+        class RaisingIterable:
+            def __iter__(self):
+                yield 1
+                raise ValueError("boom")
+
+        items = RaisingIterable()
+
+        def loop_form():
+            s = set()
+            try:
+                for x in items:
+                    s.add(1)
+            except ValueError:
+                pass
+            return s
+
+        def comprehension_form():
+            try:
+                s = {1 for x in items}
+            except ValueError:
+                pass
+            try:
+                return s
+            except UnboundLocalError:
+                return "UNBOUND"
+
+        assert loop_form() == {1}
+        assert comprehension_form() == "UNBOUND"
 
 
 class TestSafetyDictComp:

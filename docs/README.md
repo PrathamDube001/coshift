@@ -34,9 +34,11 @@ were written.
 
 ## LIST_TO_SET_IN Qualification Notes
 
-`LIST_TO_SET_IN` is production-qualified (`stable`) and enabled by default.
-It remains restricted to the literal-only domain below; the other six
-transformation rules remain quarantined and default-disabled.
+`LIST_TO_SET_IN` and `SET_COMP` are production-qualified (`stable`) and enabled
+by default. `LIST_TO_SET_IN` remains restricted to the literal-only domain
+below; `SET_COMP` is restricted to the literal iterable, hashable constant
+element, and literal condition domain enforced by its safety analysis. The
+other five transformation rules remain quarantined and default-disabled.
 
 ### Accepted domain
 
@@ -65,9 +67,10 @@ universally safe for arbitrary Python objects.
 
 ## Status
 
-`LIST_TO_SET_IN` is production-qualified, stable, and enabled by default within
-its documented literal-only domain. The other six transformation rules remain
-quarantined and default-disabled, dynamic verification is deferred, and no
-production isolation backend or approval manifest is shipped. Historical PASS
+`LIST_TO_SET_IN` and `SET_COMP` are production-qualified, stable, and enabled
+by default within their documented narrow domains. The other five
+transformation rules remain quarantined and default-disabled, dynamic
+verification is deferred, and no production isolation backend or approval
+manifest is shipped. Historical PASS
 verdicts in audit documents apply to the specific milestone and scope described
 in each report.

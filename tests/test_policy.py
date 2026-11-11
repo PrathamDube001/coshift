@@ -1,9 +1,9 @@
 """Tests for the central deny-by-default policy gate.
 
-``LIST_TO_SET_IN`` is production-qualified and enabled by default; the other
-six registered rules remain quarantined.  These tests prove that mutable
-proposal fields cannot authorize application and that direct library entry
-points cannot bypass the gate.
+``LIST_TO_SET_IN`` and ``SET_COMP`` are production-qualified and enabled by
+default; the other five registered rules remain quarantined.  These tests prove
+that mutable proposal fields cannot authorize application and that direct
+library entry points cannot bypass the gate.
 """
 
 from __future__ import annotations
@@ -70,11 +70,12 @@ def _sealed_evidence(proposal: OptimizationProposal, source: str) -> Verificatio
 class TestRulePolicy:
     """Rule enablement and verification-mode decisions."""
 
-    def test_default_policy_enables_only_list_to_set_in(self):
+    def test_default_policy_enables_only_qualified_rules(self):
+        qualified = {RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
         policy = RulePolicy.default()
         for rule_id in RuleID:
             decision = policy.evaluate_rule(rule_id)
-            if rule_id is RuleID.LIST_TO_SET_IN:
+            if rule_id in qualified:
                 assert decision.allowed is True
                 assert decision.status is PolicyStatus.ALLOWED
             else:
@@ -82,10 +83,11 @@ class TestRulePolicy:
                 assert RULE_SPECS[rule_id].maturity is RuleMaturity.QUARANTINED
                 assert decision.status is PolicyStatus.RULE_QUARANTINED
 
-    def test_only_list_to_set_in_is_stable(self):
+    def test_only_qualified_rules_are_stable(self):
+        qualified = {RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
         for rule_id in RuleID:
             spec = RULE_SPECS[rule_id]
-            if rule_id is RuleID.LIST_TO_SET_IN:
+            if rule_id in qualified:
                 assert spec.maturity is RuleMaturity.STABLE
                 assert spec.default_enabled is True
             else:

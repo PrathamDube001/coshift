@@ -4,10 +4,11 @@ This directory contains small, analysis-only examples. They are not executed by
 the automated test suite and are not claims that a transformation is safe or
 enabled.
 
-`LIST_TO_SET_IN` is production-qualified and enabled by default within its
-literal-only domain. The other six transformation rules remain quarantined, so
-their examples can demonstrate candidate detection and blocking behavior but
-cannot produce an applicable transformation through the public gate.
+`LIST_TO_SET_IN` and `SET_COMP` are production-qualified and enabled by default
+within their narrow literal-only domains. The other five transformation rules
+remain quarantined, so their examples can demonstrate candidate detection and
+blocking behavior but cannot produce an applicable transformation through the
+public gate.
 
 Try an example from the repository root:
 
@@ -22,4 +23,4 @@ kimiko diff examples/basic_project/main.py
 kimiko apply examples/basic_project/main.py --dry-run
 ```
 
-Do not expect an actual rewrite while every rule remains quarantined.
+Do not expect an actual rewrite from a quarantined rule.

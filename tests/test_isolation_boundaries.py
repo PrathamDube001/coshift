@@ -370,26 +370,27 @@ def test_normal_cli_dependency_does_not_reference_isolation() -> None:
     assert "NullIsolationBackend" not in source
 
 
-def test_only_list_to_set_in_is_promoted() -> None:
-    spec = next(
-        spec
-        for spec in iter_rule_specs()
-        if spec.rule_id is RuleID.LIST_TO_SET_IN
-    )
-    assert spec.maturity is RuleMaturity.STABLE
-    assert spec.default_enabled is True
+def test_qualified_rules_are_promoted() -> None:
+    qualified = {RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+    for rule_id in qualified:
+        spec = next(
+            spec for spec in iter_rule_specs() if spec.rule_id is rule_id
+        )
+        assert spec.maturity is RuleMaturity.STABLE
+        assert spec.default_enabled is True
 
-    decision = RulePolicy.default().evaluate_rule(RuleID.LIST_TO_SET_IN)
-    assert decision.allowed is True
-    assert decision.status is PolicyStatus.ALLOWED
+        decision = RulePolicy.default().evaluate_rule(rule_id)
+        assert decision.allowed is True
+        assert decision.status is PolicyStatus.ALLOWED
 
 
-def test_other_six_rules_remain_quarantined() -> None:
+def test_other_five_rules_remain_quarantined() -> None:
+    qualified = {RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
     specs = iter_rule_specs()
     assert len(specs) == 7
     policy = RulePolicy.default()
     for spec in specs:
-        if spec.rule_id is RuleID.LIST_TO_SET_IN:
+        if spec.rule_id in qualified:
             continue
         assert spec.maturity is RuleMaturity.QUARANTINED
         assert spec.default_enabled is False

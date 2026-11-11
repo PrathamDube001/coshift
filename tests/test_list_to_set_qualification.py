@@ -41,6 +41,11 @@ from tests.helpers import (
     make_test_transformer,
 )
 
+_QUALIFIED_RULES = frozenset({RuleID.LIST_TO_SET_IN, RuleID.SET_COMP})
+_QUARANTINED_RULES = tuple(
+    rule for rule in RuleID if rule not in _QUALIFIED_RULES
+)
+
 MEMBERSHIP_SOURCE = "if 1 in [1, 2, 3]:\n    pass\n"
 EXPECTED_MEMBERSHIP = "if 1 in {1, 2, 3}:\n    pass\n"
 
@@ -1675,7 +1680,7 @@ class TestMixedNewlineSourceOffsets:
 
 
 class TestProductionQualification:
-    """Production policy promotes only LIST_TO_SET_IN."""
+    """Production policy promotes the qualified rules."""
 
     def test_default_policy_allows_list_to_set_in(self) -> None:
         decision = RulePolicy.default().evaluate_rule(RuleID.LIST_TO_SET_IN)
@@ -1709,12 +1714,10 @@ class TestProductionQualification:
 
     @pytest.mark.parametrize(
         "rule_id",
-        [rule for rule in RuleID if rule is not RuleID.LIST_TO_SET_IN],
-        ids=[
-            rule.value for rule in RuleID if rule is not RuleID.LIST_TO_SET_IN
-        ],
+        _QUARANTINED_RULES,
+        ids=[rule.value for rule in _QUARANTINED_RULES],
     )
-    def test_test_only_policy_does_not_enable_other_rules(
+    def test_test_only_policy_does_not_enable_quarantined_rules(
         self, rule_id: RuleID
     ) -> None:
         decision = make_list_to_set_in_policy().evaluate_rule(rule_id)
@@ -1723,10 +1726,8 @@ class TestProductionQualification:
 
     @pytest.mark.parametrize(
         "rule_id",
-        [rule for rule in RuleID if rule is not RuleID.LIST_TO_SET_IN],
-        ids=[
-            rule.value for rule in RuleID if rule is not RuleID.LIST_TO_SET_IN
-        ],
+        _QUARANTINED_RULES,
+        ids=[rule.value for rule in _QUARANTINED_RULES],
     )
     def test_other_rules_remain_quarantined_and_disabled(
         self, rule_id: RuleID
@@ -1746,10 +1747,8 @@ class TestProductionQualification:
 
     @pytest.mark.parametrize(
         "rule_id",
-        [rule for rule in RuleID if rule is not RuleID.LIST_TO_SET_IN],
-        ids=[
-            rule.value for rule in RuleID if rule is not RuleID.LIST_TO_SET_IN
-        ],
+        _QUARANTINED_RULES,
+        ids=[rule.value for rule in _QUARANTINED_RULES],
     )
     def test_cli_rejects_explicit_enable_for_quarantined_rules(
         self, rule_id: RuleID, tmp_path: Path

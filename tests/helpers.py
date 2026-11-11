@@ -1,10 +1,10 @@
 """Shared test helpers for the policy-era safety contract.
 
-``LIST_TO_SET_IN`` is production-qualified and enabled by default.  The other
-six production rules remain quarantined.  Most tests exercise public boundaries
-as blocked and use private pure renderers/editors only for focused
-implementation tests.  The LIST_TO_SET_IN qualification tests use both the
-production default policy and a test-only policy subclass.
+``LIST_TO_SET_IN`` and ``SET_COMP`` are production-qualified and enabled by
+default.  The other five production rules remain quarantined.  Most tests
+exercise public boundaries as blocked and use private pure renderers/editors
+only for focused implementation tests.  The LIST_TO_SET_IN qualification tests
+use both the production default policy and a test-only policy subclass.
 """
 
 from __future__ import annotations
@@ -25,11 +25,12 @@ from kimiko.verifier import EquivalenceVerifier
 
 
 class AllowListToSetInPolicy(RulePolicy):
-    """Test-only policy that permits exactly ``LIST_TO_SET_IN``.
+    """Test-only policy that explicitly permits ``LIST_TO_SET_IN``.
 
     Production policy also enables ``LIST_TO_SET_IN`` now, but this subclass
     keeps an explicit test-only override so qualification tests remain isolated
-    from future registry changes.
+    from future registry changes.  Other rules fall back to the production
+    default policy.
     """
 
     def evaluate_rule(self, rule_id: RuleID | str) -> PolicyDecision:

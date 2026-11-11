@@ -275,7 +275,7 @@ class TestStructuralChecks:
 
     def test_set_comp_structure(self):
         candidate, rendered = _render(
-            "s = set()\nfor x in items:\n    s.add(x)",
+            "s = set()\nfor x in [1, 2, 3]:\n    s.add(1)",
             RuleID.SET_COMP,
         )
         verified, _ = make_test_verifier()._verify_set_comp_structure(
@@ -284,6 +284,54 @@ class TestStructuralChecks:
             candidate,
         )
         assert verified is True
+
+    def test_set_comp_bare_name_iterable_rejected(self):
+        candidate, _ = _render(
+            "s = set()\nfor x in items:\n    s.add(1)",
+            RuleID.SET_COMP,
+        )
+        verified, notes = make_test_verifier()._verify_set_comp_structure(
+            ast.parse(textwrap.dedent(candidate.original_code)),
+            ast.parse("s = {1 for x in items}"),
+            candidate,
+        )
+        assert verified is False
+        assert "iterable" in notes.lower()
+        assert "literal" in notes.lower()
+
+    def test_set_comp_plain_name_condition_rejected(self):
+        candidate, _ = _render(
+            "s = set()\nfor x in [1, 2, 3]:\n"
+            "    if missing_flag:\n        s.add(1)",
+            RuleID.SET_COMP,
+        )
+        verified, notes = make_test_verifier()._verify_set_comp_structure(
+            ast.parse(textwrap.dedent(candidate.original_code)),
+            ast.parse("s = {1 for x in [1, 2, 3] if missing_flag}"),
+            candidate,
+        )
+        assert verified is False
+        assert "condition" in notes.lower()
+        assert "literal" in notes.lower()
+
+    def test_set_comp_async_rejected(self):
+        candidate = _candidate(
+            "async def f():\n    s = set()\n"
+            "    async for x in [1, 2, 3]:\n        s.add(1)",
+            RuleID.SET_COMP,
+        )
+        async_module = ast.parse(
+            "async def f():\n    s = {1 async for x in [1, 2, 3]}"
+        )
+        assign = async_module.body[0].body[0]
+        trans_ast = ast.Module(body=[assign], type_ignores=[])
+        verified, notes = make_test_verifier()._verify_set_comp_structure(
+            ast.parse(textwrap.dedent(candidate.original_code)),
+            trans_ast,
+            candidate,
+        )
+        assert verified is False
+        assert "async" in notes.lower()
 
     def test_set_comp_mismatched_iterable_rejected(self):
         candidate, _ = _render(
@@ -297,6 +345,35 @@ class TestStructuralChecks:
         )
         assert verified is False
         assert "iterable" in notes.lower()
+
+    def test_set_comp_element_target_reference_rejected(self):
+        candidate, _ = _render(
+            "s = set()\nfor x in [1, 2, 3]:\n    s.add(len(s))",
+            RuleID.SET_COMP,
+        )
+        verified, notes = make_test_verifier()._verify_set_comp_structure(
+            ast.parse(textwrap.dedent(candidate.original_code)),
+            ast.parse("s = {len(s) for x in [1, 2, 3]}"),
+            candidate,
+        )
+        assert verified is False
+        assert "element" in notes.lower()
+        assert "target" in notes.lower()
+
+    def test_set_comp_condition_target_reference_rejected(self):
+        candidate, _ = _render(
+            "s = set()\nfor x in [1, 2, 3]:\n"
+            "    if x not in s:\n        s.add(x)",
+            RuleID.SET_COMP,
+        )
+        verified, notes = make_test_verifier()._verify_set_comp_structure(
+            ast.parse(textwrap.dedent(candidate.original_code)),
+            ast.parse("s = {x for x in [1, 2, 3] if x not in s}"),
+            candidate,
+        )
+        assert verified is False
+        assert "condition" in notes.lower()
+        assert "target" in notes.lower()
 
     def test_dict_comp_preserves_value_expression(self):
         candidate, rendered = _render(

@@ -256,10 +256,10 @@ class TestCLIRules:
             "identity_compare",
         ]:
             assert value in stdout
-        assert stdout.count("Maturity: quarantined") == 6
-        assert "Maturity: stable" in stdout
-        assert stdout.count("Default: enabled") == 1
-        assert stdout.count("Default: disabled") == 6
+        assert stdout.count("Maturity: quarantined") == 5
+        assert stdout.count("Maturity: stable") == 2
+        assert stdout.count("Default: enabled") == 2
+        assert stdout.count("Default: disabled") == 5
         assert "SCOPE_LEAK" in stdout
         assert "EAGER_EVALUATION_HAZARD" in stdout
         assert "UNHASHABLE_ELEMENT" in stdout
