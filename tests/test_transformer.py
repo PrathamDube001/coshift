@@ -1,11 +1,11 @@
 """Tests for the conservative transformer boundary and source editing.
 
-``LIST_TO_SET_IN`` and ``SET_COMP`` are production-qualified and enabled by
-default; the other five production rules remain quarantined and blocked under
-the production default policy.  Tests use a narrowly scoped test-only policy
-where necessary to exercise evidence attachment; private pure renderers and the
-exact source-edit utility are tested directly so implementation regressions are
-still visible.
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and ``SET_COMP`` are production-qualified
+and enabled by default; the other four production rules remain quarantined and
+blocked under the production default policy.  Tests use a narrowly scoped
+test-only policy where necessary to exercise evidence attachment; private pure
+renderers and the exact source-edit utility are tested directly so
+implementation regressions are still visible.
 """
 
 from __future__ import annotations
@@ -152,11 +152,6 @@ class TestPublicTransformationBoundary:
         "rule_id, source, expected_status",
         [
             (
-                RuleID.LOOP_TO_COMP,
-                "result = []\nfor x in items:\n    result.append(x * 2)",
-                PolicyStatus.RULE_QUARANTINED,
-            ),
-            (
                 RuleID.DICT_GET,
                 "if key in d:\n    val = d[key]\nelse:\n    val = 0",
                 PolicyStatus.RULE_QUARANTINED,
@@ -204,17 +199,20 @@ class TestPublicTransformationBoundary:
             make_test_transformer().transform_candidate(candidate)
         assert exc_info.value.decision.status is PolicyStatus.INSUFFICIENT_EVIDENCE
 
-    def test_transform_source_is_unchanged_and_blocked(self):
-        source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
-        result = make_test_transformer().transform_source(source, "sample.py")
-        assert result.original_source == source
-        assert result.transformed_source == source
-        assert result.safe_proposals == []
-        assert len(result.proposals) == 1
-        proposal = result.proposals[0]
-        assert proposal.policy_status is PolicyStatus.RULE_QUARANTINED
-        assert proposal.verified is False
-        assert proposal.evidence is None
+    def test_transform_candidate_blocks_unsafe_loop_candidate(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        candidate = candidate_for(source, RuleID.LOOP_TO_COMP)
+        with pytest.raises(PolicyViolation) as exc_info:
+            make_test_transformer().transform_candidate(candidate)
+        assert exc_info.value.decision.allowed is False
+        assert exc_info.value.decision.status is PolicyStatus.ALLOWED
+        assert "safety" in exc_info.value.decision.reason.lower()
+
+    def test_transform_candidate_allows_safe_loop_by_default(self):
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x + 1)"
+        candidate = candidate_for(source, RuleID.LOOP_TO_COMP)
+        transformed = make_test_transformer().transform_candidate(candidate)
+        assert transformed == "result = [x + 1 for x in [1, 2, 3]]"
 
     def test_transform_source_preserves_comments_and_final_newline(self):
         source = "# heading\nresult = []\nfor x in items:\n    result.append(x * 2)\n"
@@ -408,13 +406,13 @@ class TestTransformSourceEvidenceAttachment:
     """Real transform_source evidence attachment and rollback behavior."""
 
     def test_transform_source_attaches_finalized_evidence(self):
-        source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)\n"
         policy = _AllowLoopToCompPolicy()
         result = CodeTransformer(policy=policy).transform_source(
             source, "sample.py"
         )
 
-        assert result.transformed_source == "result = [x * 2 for x in items]\n"
+        assert result.transformed_source == "result = [x * 2 for x in [1, 2, 3]]\n"
         assert len(result.proposals) == 1
         proposal = result.proposals[0]
         assert proposal.rule_id is RuleID.LOOP_TO_COMP
@@ -427,12 +425,12 @@ class TestTransformSourceEvidenceAttachment:
         )
         assert proposal.evidence.verification_mode is VerificationMode.STATIC
 
-    def test_test_policy_is_narrow_and_default_policy_still_rejects(self):
+    def test_test_policy_is_narrow_and_default_policy_now_allows_loop(self):
         default_decision = RulePolicy.default().evaluate_rule(
             RuleID.LOOP_TO_COMP
         )
-        assert default_decision.allowed is False
-        assert default_decision.status is PolicyStatus.RULE_QUARANTINED
+        assert default_decision.allowed is True
+        assert default_decision.status is PolicyStatus.ALLOWED
 
         policy = _AllowLoopToCompPolicy()
         assert policy.evaluate_rule(RuleID.LOOP_TO_COMP).allowed is True
@@ -449,7 +447,7 @@ class TestTransformSourceEvidenceAttachment:
         assert decision.status is PolicyStatus.VERIFICATION_UNAVAILABLE
 
     def test_application_rejection_rolls_back_evidence_and_state(self):
-        source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)\n"
         policy = _RejectAfterEvidenceValidationPolicy()
         result = CodeTransformer(policy=policy).transform_source(
             source, "sample.py"
@@ -477,10 +475,10 @@ class TestTransformSourceEvidenceAttachment:
     def test_late_application_rejection_rolls_back_all_proposals(self):
         source = (
             "result = []\n"
-            "for x in items:\n"
+            "for x in [1, 2, 3]:\n"
             "    result.append(x * 2)\n"
             "other = []\n"
-            "for y in values:\n"
+            "for y in [4, 5, 6]:\n"
             "    other.append(y + 1)\n"
         )
         policy = _RejectAfterEvidenceValidationPolicy(reject_at=2)
@@ -502,3 +500,53 @@ class TestTransformSourceEvidenceAttachment:
             assert proposal.policy_reason == (
                 "Test-only application rejection after evidence validation"
             )
+
+
+class TestLoopToCompRemediationTransform:
+    """Unsafe LOOP_TO_COMP candidates never reach the transformed source."""
+
+    def test_bare_name_iterable_is_not_transformed(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+        result = CodeTransformer(policy=_AllowLoopToCompPolicy()).transform_source(
+            source, "sample.py"
+        )
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert result.proposals[0].verified is False
+        assert any(
+            hazard.hazard_type == "EXCEPTION_VISIBILITY"
+            for hazard in result.proposals[0].hazards
+        )
+
+    def test_shadowing_loop_variable_is_not_transformed(self):
+        source = (
+            'x = "before"\n'
+            "result = []\n"
+            "for x in [1, 2, 3]:\n"
+            "    result.append(x)\n"
+        )
+        result = CodeTransformer(policy=_AllowLoopToCompPolicy()).transform_source(
+            source, "sample.py"
+        )
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert any(
+            hazard.hazard_type == "SCOPE_LEAK"
+            for hazard in result.proposals[0].hazards
+        )
+
+    def test_module_level_async_is_not_transformed(self):
+        source = (
+            "result = []\n"
+            "async for x in [1, 2, 3]:\n"
+            "    result.append(x * 2)\n"
+        )
+        result = CodeTransformer(policy=_AllowLoopToCompPolicy()).transform_source(
+            source, "sample.py"
+        )
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert any(
+            hazard.hazard_type == "ASYNC_CONTEXT_INVALID"
+            for hazard in result.proposals[0].hazards
+        )

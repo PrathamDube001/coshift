@@ -27,7 +27,7 @@ class TestRuleRegistry:
         assert [spec.rule_id for spec in specs] == list(RuleID)
 
     def test_only_qualified_rules_are_stable_and_default_enabled(self):
-        qualified = {RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+        qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
         stable = [
             spec for spec in RULE_SPECS.values()
             if spec.maturity is RuleMaturity.STABLE

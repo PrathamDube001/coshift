@@ -71,8 +71,8 @@ _RULE_SPECS: tuple[RuleSpec, ...] = (
             "Convert a for-loop that appends to an initialized list into a "
             "list comprehension."
         ),
-        maturity=RuleMaturity.QUARANTINED,
-        default_enabled=False,
+        maturity=RuleMaturity.STABLE,
+        default_enabled=True,
         required_verification=VerificationMode.STATIC,
         version="0.1.0",
         safety_requirements=(
@@ -83,6 +83,7 @@ _RULE_SPECS: tuple[RuleSpec, ...] = (
             "PARTIAL_MUTATION",
             "ALIASING",
             "CLOSURE_CAPTURE",
+            "ASYNC_CONTEXT_INVALID",
         ),
     ),
     RuleSpec(

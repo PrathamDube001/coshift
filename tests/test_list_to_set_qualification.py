@@ -41,7 +41,9 @@ from tests.helpers import (
     make_test_transformer,
 )
 
-_QUALIFIED_RULES = frozenset({RuleID.LIST_TO_SET_IN, RuleID.SET_COMP})
+_QUALIFIED_RULES = frozenset(
+    {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+)
 _QUARANTINED_RULES = tuple(
     rule for rule in RuleID if rule not in _QUALIFIED_RULES
 )

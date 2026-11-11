@@ -1,8 +1,10 @@
 """Tests for static verification and source-bound evidence.
 
-The production policy quarantines every rule, so public verification always
-fails closed.  Pure structural checks and the sealed evidence contract are
-tested directly to catch verifier regressions without re-enabling any rule.
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and ``SET_COMP`` are production-qualified
+and enabled by default; the other four rules remain quarantined.  Public
+verification still fails closed for quarantined rules, unsafe candidates, and
+missing or mismatched source.  Pure structural checks and the sealed evidence
+contract are tested directly to catch verifier regressions.
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ from kimiko.models import (
     VerificationEvidence,
     VerificationMode,
 )
+from kimiko.policy import PolicyDecision, RulePolicy
+from kimiko.verifier import EquivalenceVerifier
 from tests.helpers import (
     candidate_for,
     issue_test_evidence,
@@ -83,8 +87,8 @@ class TestPublicVerificationBoundary:
     """Public verification requires source and remains quarantine-gated."""
 
     def test_verify_candidate_is_blocked_by_quarantine(self):
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        candidate, rendered = _render(source, RuleID.LOOP_TO_COMP)
+        source = "if key in d:\n    val = d[key]\nelse:\n    val = 0"
+        candidate, rendered = _render(source, RuleID.DICT_GET)
         result = make_test_verifier().verify_candidate(candidate, source, rendered)
         assert result.verified is False
         assert "quarantined" in result.notes.lower()
@@ -438,6 +442,90 @@ class TestStructuralChecks:
         )
         assert verified is False
         assert "accumulator" in notes.lower() or "function" in notes.lower()
+
+
+class _AllowLoopToCompPolicy(RulePolicy):
+    """Test-only policy that permits exactly LOOP_TO_COMP."""
+
+    def evaluate_rule(self, rule_id: RuleID | str) -> PolicyDecision:
+        if rule_id is RuleID.LOOP_TO_COMP:
+            return PolicyDecision(
+                allowed=True,
+                status=PolicyStatus.ALLOWED,
+                reason="test-only LOOP_TO_COMP enablement",
+                rule_id=RuleID.LOOP_TO_COMP,
+            )
+        return super().evaluate_rule(rule_id)
+
+
+class TestLoopToCompRemediationVerification:
+    """The verifier independently re-derives the remediated safety checks."""
+
+    @staticmethod
+    def _verifier() -> EquivalenceVerifier:
+        return EquivalenceVerifier(policy=_AllowLoopToCompPolicy())
+
+    def test_verifier_rejects_bare_name_iterable(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        candidate, rendered = _render(source, RuleID.LOOP_TO_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert result.evidence is None
+        assert "EXCEPTION_VISIBILITY" in result.notes
+        assert "PARTIAL_MUTATION" in result.notes
+
+    def test_verifier_rejects_shadowing_loop_variable(self):
+        source = (
+            'x = "before"\n'
+            "result = []\n"
+            "for x in [1, 2, 3]:\n"
+            "    result.append(x)"
+        )
+        candidate, rendered = _render(source, RuleID.LOOP_TO_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "SCOPE_LEAK" in result.notes
+
+    def test_verifier_rejects_module_level_async(self):
+        source = (
+            "result = []\n"
+            "async for x in [1, 2, 3]:\n"
+            "    result.append(x * 2)"
+        )
+        candidate, rendered = _render(source, RuleID.LOOP_TO_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is False
+        assert "ASYNC_CONTEXT_INVALID" in result.notes
+
+    def test_verifier_accepts_safe_literal_iterable(self):
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x + 1)"
+        candidate, rendered = _render(source, RuleID.LOOP_TO_COMP)
+        result = self._verifier().verify_candidate(candidate, source, rendered)
+        assert result.verified is True
+        assert result.evidence is not None
+
+    def test_forged_safety_flags_do_not_bypass_verifier(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        proposal = _proposal(source, RuleID.LOOP_TO_COMP)
+        proposal.is_safe = True
+        proposal.hazards = []
+        proposal.verified = True
+        verified, notes = self._verifier().verify_proposal(
+            proposal, source_code=source
+        )
+        assert verified is False
+        assert "EXCEPTION_VISIBILITY" in notes or "PARTIAL_MUTATION" in notes
+
+    def test_forged_safe_transformed_code_cannot_bypass_safety(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        candidate = _candidate(source, RuleID.LOOP_TO_COMP)
+        forged = "result = [x * 2 for x in [1, 2, 3]]"
+        result = self._verifier().verify_candidate(candidate, source, forged)
+        assert result.verified is False
+        assert (
+            "EXCEPTION_VISIBILITY" in result.notes
+            or "PARTIAL_MUTATION" in result.notes
+        )
 
 
 class TestEvidenceContract:

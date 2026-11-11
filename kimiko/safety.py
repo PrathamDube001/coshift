@@ -13,6 +13,25 @@ _MUTATING_METHODS = frozenset(
     {"append", "pop", "remove", "clear", "extend", "insert", "sort", "reverse"}
 )
 
+# Nodes that introduce a Python scope for name binding purposes.
+_SCOPE_NODES = (
+    ast.Module,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+_NESTED_SCOPE_NODES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+_COMPREHENSION_NODES = (
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
 
 class SafetyAnalyzer:
     """Analyzes candidate patterns for safety hazards."""
@@ -86,6 +105,20 @@ class SafetyAnalyzer:
                     ),
                     lineno=candidate.lineno,
                 ))
+            # SHADOWING: the original loop rebinds an existing name in the
+            # enclosing module/function/class scope.  A comprehension binds its
+            # target only inside the comprehension scope, so the pre-existing
+            # binding would survive instead of being overwritten.
+            if self._loop_var_shadows_outer_binding(candidate, loop_var):
+                hazards.append(SafetyHazard(
+                    hazard_type="SCOPE_LEAK",
+                    description=(
+                        f"Loop variable '{loop_var}' shadows an existing binding "
+                        "in the enclosing scope; the comprehension would not "
+                        "rebind it"
+                    ),
+                    lineno=candidate.lineno,
+                ))
 
         # SELF_REFERENCE: Check if target_variable is referenced in iterable, elt, or cond
         target_var = candidate.target_variable
@@ -127,8 +160,21 @@ class SafetyAnalyzer:
         # original loop's partial-progress behavior visible.  A comprehension
         # assigns the target only after the whole iteration completes, so these
         # cases cannot be treated as equivalent without stronger proof.
+        #
+        # Iteration itself must also be provably non-raising.  A bare name,
+        # attribute, call, or subscript may be a custom iterator that yields
+        # some values and then raises, leaving the original target partially
+        # populated while the comprehension target is never assigned.  Only
+        # literal containers of safe literals have statically establishable
+        # iteration behavior.  Async iteration cannot be proven safe from any
+        # literal in the accepted syntax.
+        is_async = bool(metadata.get("is_async", False))
+        unsafe_iterable = (
+            iterable_node is not None
+            and not self._is_safe_literal_iterable(iterable_node)
+        )
         risky_nodes = [iterable_node, elt_node, cond_node]
-        if any(
+        if is_async or unsafe_iterable or any(
             node is not None and self._contains_call_or_risky_expression(node)
             for node in risky_nodes
         ):
@@ -145,6 +191,20 @@ class SafetyAnalyzer:
                 description=(
                     "Target list may remain partially populated if evaluation raises "
                     "before the comprehension assignment"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # ASYNC_CONTEXT_INVALID: an asynchronous comprehension is only valid
+        # inside an async function.  The parser accepts ``async for`` in other
+        # contexts, but the compiler rejects the generated comprehension.
+        if is_async and not self._loop_is_in_async_function(candidate, loop_var):
+            hazards.append(SafetyHazard(
+                hazard_type="ASYNC_CONTEXT_INVALID",
+                description=(
+                    "Async loop is not enclosed in an async function; the "
+                    "generated async comprehension cannot be compiled in this "
+                    "context"
                 ),
                 lineno=candidate.lineno,
             ))
@@ -825,3 +885,217 @@ class SafetyAnalyzer:
         if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
             return self._is_safe_literal_expression(node)
         return False
+
+    def _loop_var_shadows_outer_binding(
+        self, candidate: CandidatePattern, loop_var: str
+    ) -> bool:
+        """Return True if the loop rebinds a name already bound in its scope.
+
+        A ``for`` statement binds its target in the enclosing module, function,
+        or class scope.  A comprehension binds its target only in the implicit
+        comprehension scope.  If the loop variable already has a binding in the
+        enclosing scope, the two forms leave observably different outer state.
+
+        The check is deliberately conservative: any other binding of the name
+        in the enclosing scope (assignment, parameter, import, nested function
+        or class name, ``for`` target, ``with`` target, ``except`` name, or
+        walrus target) counts.  Bindings in independent nested scopes do not.
+        """
+        source_code = getattr(candidate, "source_code", "")
+        loop_node = candidate.metadata.get("for_node")
+        if (
+            not isinstance(source_code, str)
+            or not source_code
+            or not isinstance(loop_node, ast.AST)
+        ):
+            # Without the exact source there is no way to establish that the
+            # name is unbound.  Fail closed.
+            return True
+
+        scope = self._enclosing_scope_for_loop(source_code, loop_node, loop_var)
+        if scope is None:
+            return True
+        bindings = self._collect_scope_bindings(scope, loop_node, loop_var)
+        return loop_var in bindings
+
+    def _loop_is_in_async_function(
+        self, candidate: CandidatePattern, loop_var: str | None
+    ) -> bool:
+        """Return True when the async loop is directly scoped by an async def."""
+        source_code = getattr(candidate, "source_code", "")
+        loop_node = candidate.metadata.get("for_node")
+        if (
+            not isinstance(source_code, str)
+            or not source_code
+            or not isinstance(loop_node, ast.AST)
+        ):
+            return False
+        scope = self._enclosing_scope_for_loop(source_code, loop_node, loop_var)
+        return isinstance(scope, ast.AsyncFunctionDef)
+
+    def _enclosing_scope_for_loop(
+        self, source_code: str, loop_node: ast.AST, loop_var: str | None
+    ) -> ast.AST | None:
+        """Find the nearest module/function/class scope containing the loop."""
+        try:
+            tree = ast.parse(source_code)
+        except Exception:  # noqa: BLE001 - malformed source fails closed
+            return None
+
+        target_lineno = getattr(loop_node, "lineno", None)
+        target_end_lineno = getattr(loop_node, "end_lineno", None)
+        if target_lineno is None:
+            return None
+
+        result: ast.AST | None = None
+
+        def visit(node: ast.AST, scope: ast.AST) -> None:
+            nonlocal result
+            if result is not None:
+                return
+            if (
+                isinstance(node, (ast.For, ast.AsyncFor))
+                and getattr(node, "lineno", None) == target_lineno
+                and getattr(node, "end_lineno", None) == target_end_lineno
+                and isinstance(node.target, ast.Name)
+                and node.target.id == loop_var
+            ):
+                result = scope
+                return
+            next_scope = node if isinstance(node, _SCOPE_NODES) else scope
+            for child in ast.iter_child_nodes(node):
+                visit(child, next_scope)
+
+        visit(tree, tree)
+        return result
+
+    def _collect_scope_bindings(
+        self, scope: ast.AST, loop_node: ast.AST, loop_var: str
+    ) -> set[str]:
+        """Collect names bound in ``scope`` outside the candidate loop target.
+
+        Nested function/class/lambda bodies and comprehension targets are
+        separate scopes and are not descended into.  Walrus targets inside
+        comprehensions bind the containing scope and are still collected.
+        """
+        names: set[str] = set()
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._add_argument_names(scope.args, names)
+        for stmt in getattr(scope, "body", []):
+            self._collect_bindings(stmt, names, loop_node, loop_var)
+        return names
+
+    def _add_argument_names(self, args: ast.arguments, names: set[str]) -> None:
+        """Add positional, keyword-only, and variadic parameter names."""
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            names.add(arg.arg)
+        if args.vararg is not None:
+            names.add(args.vararg.arg)
+        if args.kwarg is not None:
+            names.add(args.kwarg.arg)
+
+    def _add_target_names(self, target: ast.AST, names: set[str]) -> None:
+        """Add every ``Name`` store target, including unpacking targets."""
+        for node in ast.walk(target):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+
+    def _collect_namedexpr_bindings(self, node: ast.AST, names: set[str]) -> None:
+        """Add walrus targets evaluated in the current (enclosing) scope."""
+        for child in ast.walk(node):
+            if isinstance(child, ast.NamedExpr):
+                self._add_target_names(child.target, names)
+
+    def _collect_bindings(
+        self,
+        node: ast.AST,
+        names: set[str],
+        loop_node: ast.AST,
+        loop_var: str,
+    ) -> None:
+        """Collect bindings in one scope, excluding the candidate loop target."""
+        if isinstance(node, _NESTED_SCOPE_NODES):
+            names.add(node.name)
+            # Decorators, defaults, bases, and class keywords are evaluated in
+            # the enclosing scope and may contain walrus bindings.
+            for expression in getattr(node, "decorator_list", []):
+                self._collect_namedexpr_bindings(expression, names)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defaults = [
+                    *node.args.defaults,
+                    *(
+                        default
+                        for default in node.args.kw_defaults
+                        if default is not None
+                    ),
+                ]
+                for expression in defaults:
+                    self._collect_namedexpr_bindings(expression, names)
+            else:
+                for expression in node.bases:
+                    self._collect_namedexpr_bindings(expression, names)
+                for keyword in node.keywords:
+                    self._collect_namedexpr_bindings(keyword.value, names)
+            return
+
+        if isinstance(node, ast.Lambda):
+            return
+
+        if isinstance(node, _COMPREHENSION_NODES):
+            # Comprehension targets are local to the comprehension.  Walrus
+            # expressions inside it bind in the containing scope.
+            self._collect_namedexpr_bindings(node, names)
+            return
+
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            is_candidate = (
+                getattr(node, "lineno", None) == getattr(loop_node, "lineno", None)
+                and getattr(node, "end_lineno", None)
+                == getattr(loop_node, "end_lineno", None)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == loop_var
+            )
+            if not is_candidate:
+                self._add_target_names(node.target, names)
+            self._collect_bindings(node.iter, names, loop_node, loop_var)
+            for child in (*node.body, *node.orelse):
+                self._collect_bindings(child, names, loop_node, loop_var)
+            return
+
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                self._add_target_names(target, names)
+        elif isinstance(node, ast.AnnAssign):
+            self._add_target_names(node.target, names)
+        elif isinstance(node, ast.AugAssign):
+            self._add_target_names(node.target, names)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    self._add_target_names(item.optional_vars, names)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.NamedExpr):
+            self._add_target_names(node.target, names)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                for pattern_node in ast.walk(case.pattern):
+                    if (
+                        isinstance(pattern_node, (ast.MatchAs, ast.MatchStar))
+                        and pattern_node.name
+                    ):
+                        names.add(pattern_node.name)
+                    elif (
+                        isinstance(pattern_node, ast.MatchMapping)
+                        and pattern_node.rest
+                    ):
+                        names.add(pattern_node.rest)
+
+        for child_node in ast.iter_child_nodes(node):
+            self._collect_bindings(child_node, names, loop_node, loop_var)

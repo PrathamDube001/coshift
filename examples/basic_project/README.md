@@ -1,8 +1,9 @@
 # Basic Project Example
 
 This example is intended for static inspection only. Kimiko may identify the
-loop in `main.py` as a candidate for `loop_to_comprehension`, but the rule is
-quarantined and cannot be applied through the current public policy gate.
+loop in `main.py` as a candidate for `loop_to_comprehension`. The rule is now
+stable and enabled by default, but this candidate iterates over a bare name
+rather than a literal iterable, so the safety analysis still blocks the rewrite.
 
 From the repository root:
 

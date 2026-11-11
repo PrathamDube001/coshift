@@ -2,9 +2,9 @@
 
 These tests combine real analyzer/transformer/verifier paths with narrowly
 scoped test-only policies and targeted patched transform outputs to isolate
-individual apply security checks. ``LIST_TO_SET_IN`` and ``SET_COMP`` are
-production-qualified and enabled by default; the other five rules remain
-quarantined and default-deny.
+individual apply security checks. ``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and
+``SET_COMP`` are production-qualified and enabled by default; the other four
+rules remain quarantined and default-deny.
 """
 
 from __future__ import annotations
@@ -906,7 +906,7 @@ class TestApplyReviewPreparation:
         root = tmp_path / "project"
         root.mkdir()
 
-        original = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+        original = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)\n"
         (root / "main.py").write_text(original, encoding="utf-8")
 
         review = _prepare_apply_review(
@@ -916,7 +916,13 @@ class TestApplyReviewPreparation:
             show_color=False,
         )
 
-        assert review.items == []
+        assert len(review.items) == 1
+        item = review.items[0]
+        assert item.relative_path == "main.py"
+        assert len(item.proposals) == 1
+        assert item.proposals[0].is_applicable is True
+        # Preparing the review never writes; the source is unchanged.
+        assert (root / "main.py").read_text(encoding="utf-8") == original
 
 
 class _AllowLoopToCompPolicy(RulePolicy):
@@ -1065,13 +1071,13 @@ class TestMetadataEquivalent:
 class TestApplyMetadataReanalysis:
     """Real Apply review and execution with AST-bearing metadata."""
 
-    SOURCE = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+    SOURCE = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)\n"
     TWO_SOURCE = (
         "result = []\n"
-        "for x in items:\n"
+        "for x in [1, 2, 3]:\n"
         "    result.append(x * 2)\n"
         "other = []\n"
-        "for y in values:\n"
+        "for y in [4, 5, 6]:\n"
         "    other.append(y + 1)\n"
     )
 
@@ -1101,7 +1107,7 @@ class TestApplyMetadataReanalysis:
         assert proposal.is_applicable is True
         assert (
             RulePolicy.default().evaluate_rule(RuleID.LOOP_TO_COMP).status
-            is PolicyStatus.RULE_QUARANTINED
+            is PolicyStatus.ALLOWED
         )
         assert (
             policy.evaluate_verification(
@@ -1196,9 +1202,9 @@ class TestApplyMetadataReanalysis:
 class TestStandaloneApplyReviewIntegration:
     """Real-path tests for the reviewed standalone Apply command."""
 
-    SOURCE = "result = []\nfor x in items:\n    result.append(x * 2)\n"
-    MODIFIED_SOURCE = "result = []\nfor x in items:\n    result.append(x * 3)\n"
-    TRANSFORMED = "result = [x * 2 for x in items]\n"
+    SOURCE = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)\n"
+    MODIFIED_SOURCE = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 3)\n"
+    TRANSFORMED = "result = [x * 2 for x in [1, 2, 3]]\n"
 
     def _args(
         self,
@@ -1611,7 +1617,7 @@ class TestStandaloneApplyReviewIntegration:
         source.write_bytes(
             codecs.BOM_UTF8
             + b"result = []\r\n"
-            b"for x in items:\r\n"
+            b"for x in [1, 2, 3]:\r\n"
             b"    result.append(x * 2)"
         )
         original_bytes = source.read_bytes()
@@ -1888,7 +1894,7 @@ class TestStandaloneApplyReviewIntegration:
         assert writes == []
         assert file_path.read_text(encoding="utf-8") == self.SOURCE
 
-    def test_quarantined_default_policy_remains_blocked(
+    def test_default_policy_reviews_then_cancels_without_writes(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -1904,11 +1910,12 @@ class TestStandaloneApplyReviewIntegration:
         captured = capsys.readouterr()
 
         assert exit_code == 0
-        assert "0 changes applied" in captured.out
+        assert "The following changes will be applied:" in captured.out
+        assert "No files were modified." in captured.out
         assert writes == []
         assert file_path.read_text(encoding="utf-8") == self.SOURCE
 
-    def test_quarantined_enable_rule_remains_blocked(
+    def test_explicit_quarantined_enable_remains_blocked(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -1921,7 +1928,7 @@ class TestStandaloneApplyReviewIntegration:
         writes = self._forbid_writes(monkeypatch)
 
         exit_code = cli.cmd_apply(
-            self._args(file_path, enable_rule=["loop_to_comprehension"])
+            self._args(file_path, enable_rule=["dict_get_default"])
         )
         captured = capsys.readouterr()
 

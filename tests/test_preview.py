@@ -16,8 +16,8 @@ from kimiko.models import (
 from kimiko.preview import PreviewGenerator
 from tests.helpers import issue_test_evidence, make_test_transformer
 
-ORIGINAL_LOOP = "result = []\nfor x in items:\n    result.append(x * 2)"
-TRANSFORMED_LOOP = "result = [x * 2 for x in items]"
+ORIGINAL_LOOP = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)"
+TRANSFORMED_LOOP = "result = [x * 2 for x in [1, 2, 3]]"
 
 
 def _sealed_evidence(
@@ -76,15 +76,15 @@ class TestGenerateUnifiedDiff:
         assert "--- a/test.py" in diff
         assert "+++ b/test.py" in diff
         assert "-result = []" in diff
-        assert "-for x in items:" in diff
-        assert "+result = [x * 2 for x in items]" in diff
+        assert "-for x in [1, 2, 3]:" in diff
+        assert "+result = [x * 2 for x in [1, 2, 3]]" in diff
 
     def test_diff_returns_empty_on_unchanged(self):
         source = "x = 1\ny = 2"
         result = make_test_transformer().transform_source(source, "test.py")
         assert PreviewGenerator().generate_unified_diff(result) == ""
 
-    def test_diff_returns_empty_on_quarantined_proposal(self):
+    def test_diff_returns_empty_on_blocked_unsafe_proposal(self):
         source = "result = []\nfor x in items:\n    result.append(x * 2)"
         result = make_test_transformer().transform_source(source, "test.py")
         assert PreviewGenerator().generate_unified_diff(result) == ""
@@ -112,7 +112,7 @@ class TestFormatProposalPreview:
         assert "- Original:" in output
         assert "+ Transformed:" in output
         assert "result = []" in output
-        assert "result = [x * 2 for x in items]" in output
+        assert "result = [x * 2 for x in [1, 2, 3]]" in output
         assert "Verified: static checks passed" in output
 
     def test_safe_verified_proposal_with_color(self):
@@ -122,13 +122,13 @@ class TestFormatProposalPreview:
         assert "\033[31m" in output
         assert "\033[0m" in output
 
-    def test_quarantined_proposal_is_not_safe_and_verified(self):
+    def test_promoted_proposal_is_safe_and_verified(self):
         source = ORIGINAL_LOOP
         result = make_test_transformer().transform_source(source)
         output = self.preview.format_proposal_preview(result.proposals[0])
-        assert "SAFE & VERIFIED" not in output
-        assert "DISABLED (POLICY)" in output
-        assert "quarantined" in output.lower()
+        assert "SAFE & VERIFIED" in output
+        assert "DISABLED (POLICY)" not in output
+        assert "quarantined" not in output.lower()
 
     def test_blocked_unsafe_proposal(self):
         proposal = OptimizationProposal(
@@ -226,14 +226,13 @@ class TestFormatAnalysisReport:
         report = self.preview.format_analysis_report(result, show_blocked=False)
         assert "Blocked / Unverified Proposals" not in report
 
-    def test_report_quarantined_candidate(self):
+    def test_report_promoted_candidate(self):
         report = self.preview.format_analysis_report(
             make_test_transformer().transform_source(ORIGINAL_LOOP, "test.py")
         )
-        assert "Safe & Verified: 0" in report
-        assert "Blocked/Unverified: 1" in report
-        assert "Blocked / Unverified Proposals" in report
-        assert "DISABLED (POLICY)" in report
+        assert "Safe & Verified: 1" in report
+        assert "Blocked/Unverified: 0" in report
+        assert "SAFE & VERIFIED" in report
 
     def test_report_zero_candidates(self):
         source = "x = 1\ny = 2"
@@ -332,25 +331,24 @@ class TestFormatJsonReport:
         assert "--- a/test.py" in data["unified_diff"]
         assert "+++ b/test.py" in data["unified_diff"]
 
-    def test_json_report_quarantined_proposal_is_not_verified(self):
+    def test_json_report_promoted_proposal_is_verified(self):
         result = make_test_transformer().transform_source(ORIGINAL_LOOP, "test.py")
         data = json.loads(self.preview.format_json_report(result))
         prop = data["proposals"][0]
-        assert data["has_changes"] is False
-        assert prop["verified"] is False
-        assert prop["applicable"] is False
-        assert prop["policy_status"] == "rule_quarantined"
+        assert data["has_changes"] is True
+        assert prop["verified"] is True
+        assert prop["applicable"] is True
+        assert prop["policy_status"] == "allowed"
 
 
 class TestEndToEndIntegration:
-    def test_public_pipeline_reports_blocked(self):
+    def test_public_pipeline_reports_safe(self):
         source = ORIGINAL_LOOP
         result = make_test_transformer().transform_source(source, "test.py")
         report = PreviewGenerator().format_analysis_report(result)
-        assert "Safe & Verified: 0" in report
-        assert "Blocked/Unverified: 1" in report
-        assert "No changes proposed" in report
-        assert "--- a/test.py" not in report
+        assert "Safe & Verified: 1" in report
+        assert "Blocked/Unverified: 0" in report
+        assert "--- a/test.py" in report
 
     def test_json_then_validate(self):
         result = make_test_transformer().transform_source(ORIGINAL_LOOP, "test.py")

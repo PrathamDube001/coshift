@@ -1,10 +1,11 @@
 """Shared test helpers for the policy-era safety contract.
 
-``LIST_TO_SET_IN`` and ``SET_COMP`` are production-qualified and enabled by
-default.  The other five production rules remain quarantined.  Most tests
-exercise public boundaries as blocked and use private pure renderers/editors
-only for focused implementation tests.  The LIST_TO_SET_IN qualification tests
-use both the production default policy and a test-only policy subclass.
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and ``SET_COMP`` are production-qualified
+and enabled by default.  The other four production rules remain quarantined.
+Most tests exercise public boundaries as blocked and use private pure
+renderers/editors only for focused implementation tests.  The LIST_TO_SET_IN
+qualification tests use both the production default policy and a test-only
+policy subclass.
 """
 
 from __future__ import annotations

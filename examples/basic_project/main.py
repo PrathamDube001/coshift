@@ -1,8 +1,9 @@
 """Small analysis-only example for Kimiko.
 
-The loop is a candidate for the quarantined loop-to-comprehension rule. Kimiko
-can report the candidate and its policy state, but cannot currently apply the
-rewrite through the public policy gate.
+The loop is a candidate for the loop-to-comprehension rule. The rule is stable
+and enabled by default, but because the iterable is a bare name rather than a
+literal, the safety analysis blocks this rewrite. Kimiko can report the
+candidate and its policy state without applying it.
 
 This file is not executed by Kimiko or by the test suite.
 """

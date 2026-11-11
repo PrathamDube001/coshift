@@ -1,4 +1,4 @@
-"""CLI tests for the quarantine-era fail-closed behavior and JSON contract."""
+"""CLI tests for the policy-era fail-closed behavior and JSON contract."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from pathlib import Path
 from kimiko import analyze_code
 from tests.helpers import make_test_policy
 
-QUARANTINED = ["--enable-rule", "loop_to_comprehension"]
-LOOP_SOURCE = "result = []\nfor x in items:\n    result.append(x * 2)"
+QUARANTINED = ["--enable-rule", "dict_get_default"]
+LOOP_SOURCE = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)"
 UNSAFE_SOURCE = "result = []\nfor x in items:\n    result.append(x)\nprint(x)"
 
 
@@ -22,17 +22,16 @@ def run_cli(args: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
 
 
 class TestCLICheck:
-    def test_check_reports_quarantined_and_does_not_modify(self, tmp_path: Path):
+    def test_check_reports_promoted_rule_and_does_not_modify(self, tmp_path: Path):
         file_path = tmp_path / "sample.py"
         file_path.write_text(LOOP_SOURCE)
 
         exit_code, stdout, stderr = run_cli(["check", str(file_path)])
 
         assert exit_code == 0
-        assert "DISABLED (POLICY)" in stdout
+        assert "SAFE & VERIFIED" in stdout
         assert "loop_to_comprehension" in stdout
-        assert "Safe & Verified: 0" in stdout
-        assert "No changes proposed" in stdout
+        assert "Safe & Verified: 1" in stdout
         assert file_path.read_text() == LOOP_SOURCE
         assert stderr == ""
 
@@ -81,11 +80,13 @@ class TestCLICheck:
         assert exit_code == 0
         data = json.loads(stdout)
         assert data["file_path"] == str(file_path)
-        assert data["has_changes"] is False
-        assert data["summary"]["safe_verified_count"] == 0
-        assert data["summary"]["blocked_count"] == 1
+        assert data["has_changes"] is True
+        assert data["summary"]["safe_verified_count"] == 1
+        assert data["summary"]["blocked_count"] == 0
         assert data["proposals"][0]["rule_id"] == "loop_to_comprehension"
-        assert data["proposals"][0]["policy_status"] == "rule_quarantined"
+        assert data["proposals"][0]["policy_status"] == "allowed"
+        assert data["proposals"][0]["verified"] is True
+        assert data["proposals"][0]["applicable"] is True
 
     def test_check_json_single_file_syntax_error_is_parseable(self, tmp_path: Path):
         file_path = tmp_path / "broken.py"
@@ -166,13 +167,13 @@ class TestCLICheck:
 
 
 class TestCLIDiff:
-    def test_diff_reports_no_safe_changes(self, tmp_path: Path):
+    def test_diff_reports_safe_changes(self, tmp_path: Path):
         file_path = tmp_path / "sample.py"
         file_path.write_text(LOOP_SOURCE)
         exit_code, stdout, stderr = run_cli(["diff", str(file_path)])
         assert exit_code == 0
-        assert "No safe optimizations found." in stdout
-        assert "blocked or unverified" in stdout
+        assert "No safe optimizations found." not in stdout
+        assert "+result = [x * 2 for x in [1, 2, 3]]" in stdout
         assert file_path.read_text() == LOOP_SOURCE
 
     def test_diff_color_does_not_crash(self, tmp_path: Path):
@@ -190,16 +191,18 @@ class TestCLIDiff:
         assert exit_code == 0
         assert "=== Scanning: one.py ===" in stdout
         assert "Directory Scan Summary" in stdout
-        assert "Total safe optimizations found: 0" in stdout
+        assert "Total safe optimizations found: 1" in stdout
 
 
 class TestCLIApply:
-    def test_apply_quarantined_file_leaves_source_unchanged(self, tmp_path: Path):
+    def test_apply_promoted_file_requires_approval_and_leaves_source_unchanged(
+        self, tmp_path: Path
+    ):
         file_path = tmp_path / "sample.py"
         file_path.write_text(LOOP_SOURCE)
         exit_code, stdout, stderr = run_cli(["apply", str(file_path)])
         assert exit_code == 0
-        assert "0 changes applied" in stdout
+        assert "No files were modified." in stdout
         assert file_path.read_text() == LOOP_SOURCE
         assert not (tmp_path / "sample.py.bak").exists()
 
@@ -221,7 +224,8 @@ class TestCLIApply:
             ["apply", str(file_path), "--dry-run"]
         )
         assert exit_code == 0
-        assert "0 changes applied" in stdout
+        assert "The following changes would be applied:" in stdout
+        assert "No files were modified." in stdout
         assert file_path.read_text() == LOOP_SOURCE
 
     def test_apply_explicit_quarantined_enable_fails_closed(self, tmp_path: Path):
@@ -256,10 +260,10 @@ class TestCLIRules:
             "identity_compare",
         ]:
             assert value in stdout
-        assert stdout.count("Maturity: quarantined") == 5
-        assert stdout.count("Maturity: stable") == 2
-        assert stdout.count("Default: enabled") == 2
-        assert stdout.count("Default: disabled") == 5
+        assert stdout.count("Maturity: quarantined") == 4
+        assert stdout.count("Maturity: stable") == 3
+        assert stdout.count("Default: enabled") == 3
+        assert stdout.count("Default: disabled") == 4
         assert "SCOPE_LEAK" in stdout
         assert "EAGER_EVALUATION_HAZARD" in stdout
         assert "UNHASHABLE_ELEMENT" in stdout
@@ -267,14 +271,14 @@ class TestCLIRules:
 
 
 class TestPublicAPI:
-    def test_analyze_code_function_reports_blocked(self):
+    def test_analyze_code_function_reports_promoted_rule(self):
         result = analyze_code(LOOP_SOURCE, "test.py", policy=make_test_policy())
         assert len(result.proposals) == 1
         assert result.proposals[0].rule_id.value == "loop_to_comprehension"
         assert result.proposals[0].is_safe is True
-        assert result.proposals[0].verified is False
-        assert result.proposals[0].evidence is None
-        assert result.safe_proposals == []
+        assert result.proposals[0].verified is True
+        assert result.proposals[0].evidence is not None
+        assert result.safe_proposals == [result.proposals[0]]
 
     def test_analyze_code_unsafe(self):
         result = analyze_code(UNSAFE_SOURCE, "test.py")
@@ -343,20 +347,22 @@ class TestPublicAPI:
 
 
 class TestCLIEndToEnd:
-    def test_check_then_apply_preserves_quarantined_source(self, tmp_path: Path):
+    def test_check_then_apply_requires_approval_and_preserves_source(
+        self, tmp_path: Path
+    ):
         file_path = tmp_path / "test.py"
         file_path.write_text(LOOP_SOURCE)
 
         exit_code, stdout, _ = run_cli(["check", str(file_path)])
         assert exit_code == 0
-        assert "Safe & Verified: 0" in stdout
+        assert "Safe & Verified: 1" in stdout
 
         exit_code, stdout, _ = run_cli(["apply", str(file_path)])
         assert exit_code == 0
-        assert "0 changes applied" in stdout
+        assert "No files were modified." in stdout
         assert file_path.read_text() == LOOP_SOURCE
 
-    def test_quarantined_rules_stay_blocked_and_list_to_set_in_unsafe_is_blocked(
+    def test_promoted_and_quarantined_rules_report_correctly(
         self, tmp_path: Path
     ):
         source = (
@@ -372,14 +378,11 @@ class TestCLIEndToEnd:
         )
         assert exit_code == 0
         data = json.loads(stdout)
-        assert data["summary"]["safe_verified_count"] == 0
+        assert data["summary"]["safe_verified_count"] == 1
         assert len(data["proposals"]) == 3
-        assert all(p["applicable"] is False for p in data["proposals"])
         by_rule = {p["rule_id"]: p for p in data["proposals"]}
-        assert (
-            by_rule["loop_to_comprehension"]["policy_status"]
-            == "rule_quarantined"
-        )
+        assert by_rule["loop_to_comprehension"]["policy_status"] == "allowed"
+        assert by_rule["loop_to_comprehension"]["applicable"] is True
         assert (
             by_rule["dict_get_default"]["policy_status"]
             == "rule_quarantined"
@@ -402,8 +405,8 @@ class TestCLIDirectoryScanning:
         assert exit_code == 0
         assert "Directory Scan Summary" in stdout
         assert "Files scanned: 2" in stdout
-        assert "Total safe optimizations found: 0" in stdout
-        assert "Total blocked / unverified: 2" in stdout
+        assert "Total safe optimizations found: 1" in stdout
+        assert "Total blocked / unverified: 1" in stdout
         assert "Bug Report:" in stdout
         assert "No errors" in stdout
 

@@ -172,14 +172,13 @@ class TestSafetyLoopToComp:
     def test_safe_loop_no_hazards(self):
         """Test safe loop produces no hazards."""
         source = """result = []
-for x in items:
+for x in [1, 2, 3]:
     result.append(x * 2)"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
         safety = SafetyAnalyzer()
         hazards = safety.check_candidate(candidates[0])
         assert len(hazards) == 0
-
     def test_while_loop_does_not_crash_scope_analysis(self):
         """While nodes have no target and must not be treated as For nodes."""
         source = """result = []
@@ -198,7 +197,7 @@ print(x)"""
     def test_scope_leak_loop_var_used_after(self):
         """Test SCOPE_LEAK when loop variable used after loop."""
         source = """result = []
-for x in items:
+for x in [1, 2, 3]:
     result.append(x)
 print(x)"""
         analyzer = CodeAnalyzer(source)
@@ -291,6 +290,174 @@ for x in items:
         hazards = safety.check_candidate(candidates[0])
         side_effects = [h for h in hazards if h.hazard_type == "SIDE_EFFECT_HAZARD"]
         assert len(side_effects) == 1
+
+
+class TestLoopToCompRemediation:
+    """Regression tests for the independently audited LOOP_TO_COMP failures."""
+
+    @staticmethod
+    def _hazards(source: str) -> list[str]:
+        candidate = CodeAnalyzer(source).find_candidates()[0]
+        return [h.hazard_type for h in SafetyAnalyzer().check_candidate(candidate)]
+
+    def test_bare_name_iterable_is_rejected(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        hazards = self._hazards(source)
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_attribute_iterable_is_rejected(self):
+        source = "result = []\nfor x in obj.items:\n    result.append(x * 2)"
+        hazards = self._hazards(source)
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_call_iterable_is_rejected(self):
+        source = "result = []\nfor x in get_items():\n    result.append(x * 2)"
+        hazards = self._hazards(source)
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_subscript_iterable_is_rejected(self):
+        source = "result = []\nfor x in items[1:]:\n    result.append(x * 2)"
+        hazards = self._hazards(source)
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_safe_literal_iterables_are_accepted(self):
+        sources = [
+            "result = []\nfor x in [1, 2, 3]:\n    result.append(x + 1)",
+            "result = []\nfor x in (1, 2, 3):\n    result.append(x * 2)",
+            "result = []\nfor x in {1, 2, 3}:\n    result.append(x)",
+            'result = []\nfor x in {"a": 1}:\n    result.append(x)',
+            'result = []\nfor x in "abc":\n    result.append(x)',
+            'result = []\nfor x in b"abc":\n    result.append(x)',
+            "result = []\nfor x in [[1], [2]]:\n    result.append(x)",
+            "result = []\nfor x in [1, (2, 3), [4]]:\n    result.append(x)",
+        ]
+        for source in sources:
+            assert self._hazards(source) == [], source
+
+    def test_module_outer_binding_shadowing_is_rejected(self):
+        source = (
+            'x = "before"\n'
+            "result = []\n"
+            "for x in [1, 2, 3]:\n"
+            "    result.append(x)"
+        )
+        assert "SCOPE_LEAK" in self._hazards(source)
+
+    def test_function_local_binding_shadowing_is_rejected(self):
+        source = (
+            "def f():\n"
+            '    x = "before"\n'
+            "    result = []\n"
+            "    for x in [1, 2, 3]:\n"
+            "        result.append(x)"
+        )
+        assert "SCOPE_LEAK" in self._hazards(source)
+
+    def test_parameter_shadowing_is_rejected(self):
+        source = (
+            "def f(x):\n"
+            "    result = []\n"
+            "    for x in [1, 2, 3]:\n"
+            "        result.append(x)"
+        )
+        assert "SCOPE_LEAK" in self._hazards(source)
+
+    def test_nonlocal_enclosing_binding_shadowing_is_rejected(self):
+        source = (
+            "def outer():\n"
+            '    x = "before"\n'
+            "    def inner():\n"
+            "        nonlocal x\n"
+            "        result = []\n"
+            "        for x in [1, 2, 3]:\n"
+            "            result.append(x)"
+        )
+        assert "SCOPE_LEAK" in self._hazards(source)
+
+    def test_independent_nested_scope_same_name_is_not_rejected(self):
+        source = (
+            "def f():\n"
+            '    x = "before"\n'
+            "def g():\n"
+            "    result = []\n"
+            "    for x in [1, 2, 3]:\n"
+            "        result.append(x)"
+        )
+        assert self._hazards(source) == []
+
+    def test_module_binding_does_not_shadow_function_loop_variable(self):
+        source = (
+            'x = "before"\n'
+            "def g():\n"
+            "    result = []\n"
+            "    for x in [1, 2, 3]:\n"
+            "        result.append(x)"
+        )
+        assert self._hazards(source) == []
+
+    def test_module_level_async_is_rejected(self):
+        source = (
+            "result = []\n"
+            "async for x in [1, 2, 3]:\n"
+            "    result.append(x * 2)"
+        )
+        hazards = self._hazards(source)
+        assert "ASYNC_CONTEXT_INVALID" in hazards
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_async_inside_sync_function_is_rejected(self):
+        source = (
+            "def f():\n"
+            "    result = []\n"
+            "    async for x in [1, 2, 3]:\n"
+            "        result.append(x * 2)"
+        )
+        assert "ASYNC_CONTEXT_INVALID" in self._hazards(source)
+
+    def test_async_inside_async_function_has_valid_context_but_is_still_rejected(
+        self,
+    ):
+        source = (
+            "async def f():\n"
+            "    result = []\n"
+            "    async for x in [1, 2, 3]:\n"
+            "        result.append(x * 2)"
+        )
+        hazards = self._hazards(source)
+        assert "ASYNC_CONTEXT_INVALID" not in hazards
+        # Async iteration itself cannot be proven non-raising from a literal.
+        assert "EXCEPTION_VISIBILITY" in hazards
+        assert "PARTIAL_MUTATION" in hazards
+
+    def test_async_in_nested_sync_function_is_rejected(self):
+        source = (
+            "async def outer():\n"
+            "    def inner():\n"
+            "        result = []\n"
+            "        async for x in [1, 2, 3]:\n"
+            "            result.append(x * 2)"
+        )
+        assert "ASYNC_CONTEXT_INVALID" in self._hazards(source)
+
+    def test_async_in_class_body_is_not_detected(self):
+        source = (
+            "async def outer():\n"
+            "    class C:\n"
+            "        result = []\n"
+            "        async for x in [1, 2, 3]:\n"
+            "            result.append(x * 2)"
+        )
+        candidates = [
+            candidate
+            for candidate in CodeAnalyzer(source).find_candidates()
+            if candidate.rule_id is RuleID.LOOP_TO_COMP
+        ]
+        assert candidates == []
 
 
 class TestSafetyDictGet:
@@ -550,7 +717,7 @@ if y in [1, 2, 3]:
         """Test that only truly safe patterns pass safety."""
         source = """# Safe loop
 result = []
-for x in items:
+for x in [1, 2, 3]:
     result.append(x * 2)
 
 # Unsafe loop (scope leak)

@@ -427,11 +427,11 @@ class TestAnalyzeConfirmedSelection:
         assert run_result.parsing_failures == 1
         assert run_result.other_errors == 0
 
-    def test_analyze_quarantined_rules_blocked(self, tmp_path: Path) -> None:
-        """The quarantined loop proposal shows policy_status=rule_quarantined."""
+    def test_analyze_unsafe_loop_blocked(self, tmp_path: Path) -> None:
+        """The policy-allowed loop proposal is blocked by safety hazards."""
         root = tmp_path / "project"
         root.mkdir()
-        # Loop that would be optimized if not quarantined
+        # Unsafe iterable: policy allows LOOP_TO_COMP but safety must block it.
         source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
         (root / "module.py").write_text(source, encoding="utf-8")
 
@@ -445,9 +445,11 @@ class TestAnalyzeConfirmedSelection:
         successful_pfs = [pf for pf in run_result.per_file if pf.result is not None]
         assert len(successful_pfs) == 1
         result = successful_pfs[0].result
-        # All proposals should be blocked due to quarantine
+        # Policy allows the rule, but the unsafe candidate stays unverified.
         for proposal in result.proposals:
-            assert proposal.policy_status == PolicyStatus.RULE_QUARANTINED
+            assert proposal.policy_status == PolicyStatus.ALLOWED
+            assert proposal.hazards
+            assert proposal.verified is False
         assert run_result.total_safe == 0
         assert run_result.total_blocked > 0
 

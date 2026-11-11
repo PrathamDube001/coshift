@@ -128,7 +128,8 @@ class TestNoSourceExecution:
         assert not sentinel.exists()
         assert result.transformed_source == source
         assert result.safe_proposals == []
-        assert result.proposals[0].policy_reason
+        assert result.proposals[0].hazards
+        assert result.proposals[0].verified is False
 
     def test_dynamic_snippet_verification_is_rejected_without_execution(
         self, tmp_path: Path
@@ -180,22 +181,22 @@ class TestCliSafety:
             ]
         )
 
-        assert exit_code == 1
-        assert "quarantined" in stderr.lower()
+        assert exit_code == 0
+        assert "BLOCKED (UNSAFE)" in stdout
         assert "SAFE & VERIFIED" not in stdout
         assert not sentinel.exists()
         assert file_path.read_text(encoding="utf-8") == source
 
-    def test_check_default_reports_policy_disabled(self, tmp_path: Path):
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+    def test_check_default_reports_promoted_rule(self, tmp_path: Path):
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)"
         file_path = tmp_path / "safe.py"
         file_path.write_text(source, encoding="utf-8")
 
         exit_code, stdout, _stderr = _run_cli(["check", str(file_path)])
 
         assert exit_code == 0
-        assert "DISABLED (POLICY)" in stdout
-        assert "SAFE & VERIFIED" not in stdout
+        assert "SAFE & VERIFIED" in stdout
+        assert "DISABLED (POLICY)" not in stdout
         assert file_path.read_text(encoding="utf-8") == source
 
     def test_apply_without_enable_flag_does_not_write(self, tmp_path: Path):
@@ -210,7 +211,7 @@ class TestCliSafety:
         assert file_path.read_text(encoding="utf-8") == source
 
     def test_diff_preview_does_not_modify_file(self, tmp_path: Path):
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)"
         file_path = tmp_path / "safe.py"
         file_path.write_text(source, encoding="utf-8")
 
@@ -218,9 +219,8 @@ class TestCliSafety:
             ["diff", str(file_path), "--enable-rule", "loop_to_comprehension"]
         )
 
-        assert exit_code == 1
-        assert "quarantined" in stderr.lower()
-        assert "+++ b/" not in stdout
+        assert exit_code == 0
+        assert "+++ b/" in stdout
         assert file_path.read_text(encoding="utf-8") == source
 
     def test_quarantined_rule_is_rejected_with_useful_error(self, tmp_path: Path):
@@ -260,11 +260,11 @@ class TestCliSafety:
         data = json.loads(stdout)
         assert isinstance(data, list)
         assert len(data) == 2
-        assert data[0]["summary"]["disabled_by_policy_count"] == 1
-        assert data[0]["summary"]["policy_blocked_count"] == 1
+        assert data[0]["summary"]["disabled_by_policy_count"] == 0
+        assert data[0]["summary"]["blocked_count"] == 1
 
-    def test_json_output_is_valid_and_reports_policy_block(self, tmp_path: Path):
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+    def test_json_output_is_valid_and_reports_safe_promotion(self, tmp_path: Path):
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)"
         file_path = tmp_path / "safe.py"
         file_path.write_text(source, encoding="utf-8")
 
@@ -274,11 +274,12 @@ class TestCliSafety:
 
         assert exit_code == 0
         data = json.loads(stdout)
-        assert data["has_changes"] is False
-        assert data["proposals"][0]["policy_status"] == "rule_quarantined"
-        assert data["proposals"][0]["verified"] is False
-        assert data["summary"]["disabled_by_policy_count"] == 1
-        assert data["summary"]["policy_blocked_count"] == 1
+        assert data["has_changes"] is True
+        assert data["proposals"][0]["policy_status"] == "allowed"
+        assert data["proposals"][0]["verified"] is True
+        assert data["proposals"][0]["applicable"] is True
+        assert data["summary"]["disabled_by_policy_count"] == 0
+        assert data["summary"]["blocked_count"] == 0
 
 
 class TestVerifierFailClosed:

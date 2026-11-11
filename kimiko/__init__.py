@@ -60,11 +60,11 @@ def analyze_code(
 ) -> AnalysisResult:
     """Analyze Python source code and return optimization proposals.
 
-    ``LIST_TO_SET_IN`` and ``SET_COMP`` are production-qualified and enabled by
-    default.  The other five registered rules remain quarantined and cannot be
-    enabled until their proof obligations are satisfied.  Analysis and
-    diagnostics still run for quarantined rules; only transformation,
-    verification, and application are gated.
+    ``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, and ``SET_COMP`` are
+    production-qualified and enabled by default.  The other four registered
+    rules remain quarantined and cannot be enabled until their proof obligations
+    are satisfied.  Analysis and diagnostics still run for quarantined rules;
+    only transformation, verification, and application are gated.
 
     Args:
         source_code: The Python source code to analyze.

@@ -210,6 +210,11 @@ class CodeTransformer:
         try:
             transformed_source = _apply_source_edits(source, [plan.edit])
             ast.parse(transformed_source)
+            # Compilation validates syntax and bytecode without executing the
+            # analyzed program.  This catches constructs the parser accepts but
+            # the compiler rejects, such as an asynchronous comprehension
+            # outside an async function.
+            compile(transformed_source, "<kimiko>", "exec")
             final_evidence = self.verifier.finalize_evidence(
                 plan.evidence, fresh, source, transformed_source, edit=plan.edit
             )
@@ -290,6 +295,10 @@ class CodeTransformer:
             try:
                 candidate_source = _apply_source_edits(source_code, edits)
                 ast.parse(candidate_source)
+                # Compilation validates syntax and bytecode without executing
+                # the analyzed program.  This catches constructs the parser
+                # accepts but the compiler rejects.
+                compile(candidate_source, "<kimiko>", "exec")
             except Exception as exc:  # noqa: BLE001 - rollback all changes
                 note = (
                     f"Source edit or final syntax validation failed closed: {exc}"

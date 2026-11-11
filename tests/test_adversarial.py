@@ -82,7 +82,7 @@ class TestForgedTrustInputs:
         )
 
         assert verified is False
-        assert "quarantined" in notes.lower()
+        assert "SCOPE_LEAK" in notes
         assert proposal.evidence is None
 
     def test_unrelated_source_is_rejected(self):
@@ -179,7 +179,7 @@ class TestForgedTrustInputs:
         assert "element" in notes.lower()
 
     def test_only_qualified_rules_are_promoted(self):
-        qualified = {RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
+        qualified = {RuleID.LOOP_TO_COMP, RuleID.LIST_TO_SET_IN, RuleID.SET_COMP}
         assert len(RULE_SPECS) == len(RuleID)
         for rule_id in RuleID:
             spec = RULE_SPECS[rule_id]
@@ -411,7 +411,7 @@ class TestCliJsonAdversarial:
                 str(tmp_path),
                 "--json",
                 "--enable-rule",
-                "loop_to_comprehension",
+                "dict_get_default",
             ]
         )
         assert exit_code == 1
@@ -440,7 +440,7 @@ class TestPublicBlocking:
             (
                 "result = []\nfor x in items:\n    result.append(x * 2)",
                 RuleID.LOOP_TO_COMP,
-                PolicyStatus.RULE_QUARANTINED,
+                PolicyStatus.ALLOWED,
             ),
             (
                 "if key in d:\n    val = d[key]\nelse:\n    val = 0",
