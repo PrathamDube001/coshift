@@ -2,8 +2,8 @@
 
 These tests combine real analyzer/transformer/verifier paths with narrowly
 scoped test-only policies and targeted patched transform outputs to isolate
-individual apply security checks. Production rules remain quarantined and
-default-deny.
+individual apply security checks. ``LIST_TO_SET_IN`` is production-qualified and
+enabled by default; the other six rules remain quarantined and default-deny.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from kimiko.models import (
 )
 from kimiko.policy import PolicyDecision, RulePolicy
 from kimiko.writer import FileContent, read_text_file
+from tests.helpers import issue_test_evidence
 
 
 def _make_listed_file(identifier: int, relative_path: str, root: Path) -> ListedFile:
@@ -73,8 +74,7 @@ def _make_evidence(
     verification_mode: VerificationMode = VerificationMode.STATIC,
     target_variable: str = "x",
 ) -> VerificationEvidence:
-    from kimiko.models import VerificationEvidence
-    return VerificationEvidence._issue(
+    return issue_test_evidence(
         rule_id=rule_id,
         original_source=original,
         transformed_source=transformed,
@@ -103,11 +103,10 @@ def _make_proposal(
     from kimiko.models import (
         OptimizationProposal,
         PolicyStatus,
-        VerificationEvidence,
         VerificationMode,
     )
     if evidence is None:
-        evidence = VerificationEvidence._issue(
+        evidence = issue_test_evidence(
             rule_id=rule_id,
             original_source=original_code,
             transformed_source=transformed_code,
@@ -191,8 +190,8 @@ class TestExecuteApplyReviewSecurity:
 
     @pytest.mark.skip(
         reason=(
-            "Requires verified proposal (is_applicable=True), "
-            "but all production rules are quarantined"
+            "Placeholder retained for a dedicated verified-proposal "
+            "write test"
         )
     )
     def test_matching_source_and_transformed_permits_write(self, tmp_path: Path):
@@ -633,8 +632,7 @@ class TestEvidenceValidation:
         verification_mode: VerificationMode = VerificationMode.STATIC,
         target_variable: str = "x",
     ) -> VerificationEvidence:
-        from kimiko.models import VerificationEvidence
-        return VerificationEvidence._issue(
+        return issue_test_evidence(
             rule_id=rule_id,
             original_source=original,
             transformed_source=transformed,
@@ -663,11 +661,10 @@ class TestEvidenceValidation:
         from kimiko.models import (
             OptimizationProposal,
             PolicyStatus,
-            VerificationEvidence,
             VerificationMode,
         )
         if evidence is None:
-            evidence = VerificationEvidence._issue(
+            evidence = issue_test_evidence(
                 rule_id=rule_id,
                 original_source=original_code,
                 transformed_source=transformed_code,

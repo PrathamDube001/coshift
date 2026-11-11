@@ -28,7 +28,13 @@ from kimiko.models import (
 )
 from kimiko.policy import PolicyDecision, PolicyViolation, RulePolicy
 from kimiko.safety import SafetyAnalyzer
-from kimiko.verifier import EquivalenceVerifier, VerificationResult
+from kimiko.verifier import (
+    EquivalenceVerifier,
+    VerificationResult,
+    _line_content_end,
+    _line_starts,
+    _node_offsets,
+)
 
 
 class OverlappingSourceEditsError(ValueError):
@@ -61,57 +67,6 @@ class _CandidatePlan:
 def _digest_source(source: str) -> str:
     """Return the SHA-256 digest used for candidate/source binding."""
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
-
-
-def _byte_to_char_idx(line: str, byte_offset: int) -> int:
-    """Convert a UTF-8 byte offset from ast.col_offset to a character index."""
-    encoded = line.encode("utf-8")
-    if byte_offset >= len(encoded):
-        return len(line)
-    return len(encoded[:byte_offset].decode("utf-8"))
-
-
-def _line_starts(source: str) -> list[int]:
-    """Return character offsets at the start of each physical source line."""
-    starts = [0]
-    for index, char in enumerate(source):
-        if char == "\n":
-            starts.append(index + 1)
-    return starts
-
-
-def _line_content_end(source: str, line_start: int) -> int:
-    """Return the offset just before the line's newline sequence, if any."""
-    newline = source.find("\n", line_start)
-    if newline == -1:
-        return len(source)
-    if newline > line_start and source[newline - 1] == "\r":
-        return newline - 1
-    return newline
-
-
-def _node_offsets(source: str, node: ast.AST) -> tuple[int, int]:
-    """Return exact character offsets for an AST node in ``source``."""
-    starts = _line_starts(source)
-    lineno = getattr(node, "lineno", None)
-    end_lineno = getattr(node, "end_lineno", None)
-    col_offset = getattr(node, "col_offset", None)
-    end_col_offset = getattr(node, "end_col_offset", None)
-    if not isinstance(lineno, int) or not isinstance(end_lineno, int):
-        raise ValueError("AST node has no source location")
-    if not isinstance(col_offset, int) or not isinstance(end_col_offset, int):
-        raise ValueError("AST node has no source column information")
-    if lineno < 1 or end_lineno < lineno or end_lineno > len(starts):
-        raise ValueError("AST node source location is outside source")
-
-    start_line = source[starts[lineno - 1]:_line_content_end(source, starts[lineno - 1])]
-    end_line_start = starts[end_lineno - 1]
-    end_line = source[end_line_start:_line_content_end(source, end_line_start)]
-    start = starts[lineno - 1] + _byte_to_char_idx(start_line, col_offset)
-    end = end_line_start + _byte_to_char_idx(end_line, end_col_offset)
-    if start > end:
-        raise ValueError("AST node source range is invalid")
-    return start, end
 
 
 def _detect_newline(source: str) -> str:
@@ -256,7 +211,7 @@ class CodeTransformer:
             transformed_source = _apply_source_edits(source, [plan.edit])
             ast.parse(transformed_source)
             final_evidence = self.verifier.finalize_evidence(
-                plan.evidence, fresh, source, transformed_source
+                plan.evidence, fresh, source, transformed_source, edit=plan.edit
             )
             plan.proposal.evidence = final_evidence
             decision = self.policy.evaluate_application(
@@ -348,15 +303,22 @@ class CodeTransformer:
                 transformed_source = source_code
             else:
                 try:
-                    finalized: list[tuple[_CandidatePlan, VerificationEvidence]] = []
+                    entries: list[
+                        tuple[VerificationEvidence, CandidatePattern, _SourceEdit]
+                    ] = []
                     for plan in accepted:
                         assert plan.evidence is not None
-                        final_evidence = self.verifier.finalize_evidence(
-                            plan.evidence,
-                            plan.candidate,
-                            source_code,
-                            candidate_source,
-                        )
+                        assert plan.edit is not None
+                        entries.append((plan.evidence, plan.candidate, plan.edit))
+                    finalized_evidence = self.verifier.finalize_evidence_set(
+                        entries,
+                        source_code,
+                        candidate_source,
+                    )
+                    finalized: list[tuple[_CandidatePlan, VerificationEvidence]] = []
+                    for plan, final_evidence in zip(
+                        accepted, finalized_evidence, strict=True
+                    ):
                         # Application validation requires the proposal to hold
                         # the exact sealed evidence being validated.
                         plan.proposal.evidence = final_evidence

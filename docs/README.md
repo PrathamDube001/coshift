@@ -32,9 +32,42 @@ were written.
 - [Implementation reports](development/implementation-reports/)
 - [Historical development archive](development/archive/README.md)
 
+## LIST_TO_SET_IN Qualification Notes
+
+`LIST_TO_SET_IN` is production-qualified (`stable`) and enabled by default.
+It remains restricted to the literal-only domain below; the other six
+transformation rules remain quarantined and default-disabled.
+
+### Accepted domain
+
+- Exactly one `In` or `NotIn` comparison.
+- A list literal comparator containing at least three elements.
+- A constant left operand.
+- List elements restricted to constants or recursively supported tuples of
+  constants.
+- Calls, names, attributes, subscripts, unary expressions, comprehensions,
+  custom objects, and non-literal containers are outside the accepted domain.
+- A comment overlapping the candidate list prevents transformation.
+
+### Known behavior
+
+- `ast.unparse` may normalize literal spelling, for example `1e400` to
+  `1e309`; the normalized literal preserves the same value and membership
+  behavior.
+- Two textually identical membership expressions on the same line may result
+  in only the first occurrence being transformed. This is a partial
+  optimization, not a semantic change.
+- Some otherwise hashable expressions, such as tuple left operands and
+  negative numeric literals, are conservatively rejected.
+
+The rule is restricted to its verified literal-only domain. It is not
+universally safe for arbitrary Python objects.
+
 ## Status
 
-The current project remains an alpha. All seven transformation rules are
-quarantined, dynamic verification is deferred, and no production isolation
-backend or approval manifest is shipped. Historical PASS verdicts in audit
-documents apply to the specific milestone and scope described in each report.
+`LIST_TO_SET_IN` is production-qualified, stable, and enabled by default within
+its documented literal-only domain. The other six transformation rules remain
+quarantined and default-disabled, dynamic verification is deferred, and no
+production isolation backend or approval manifest is shipped. Historical PASS
+verdicts in audit documents apply to the specific milestone and scope described
+in each report.

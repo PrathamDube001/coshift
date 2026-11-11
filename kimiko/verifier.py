@@ -15,20 +15,178 @@ from __future__ import annotations
 import ast
 import hashlib
 import textwrap
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from kimiko.analyzer import CodeAnalyzer
 from kimiko.models import (
+    _EVIDENCE_ISSUER_TOKEN,
     CandidatePattern,
     OptimizationProposal,
     RuleID,
     VerificationEvidence,
     VerificationMode,
+    _issue_evidence,
 )
 from kimiko.policy import RulePolicy
 from kimiko.rules import get_rule_spec
 from kimiko.safety import SafetyAnalyzer
+
+
+class _SourceEditLike(Protocol):
+    """Structural contract for an exact source edit supplied by the transformer."""
+
+    @property
+    def start(self) -> int: ...
+
+    @property
+    def end(self) -> int: ...
+
+    @property
+    def replacement(self) -> str: ...
+
+    @property
+    def rule_id(self) -> RuleID: ...
+
+    @property
+    def lineno(self) -> int: ...
+
+    @property
+    def end_lineno(self) -> int: ...
+
+
+def _apply_source_edits(source: str, edits: Sequence[_SourceEditLike]) -> str:
+    """Apply non-overlapping exact source edits for finalization checks.
+
+    This deliberately duplicates the transformer's small edit applier so the
+    verifier can independently reconstruct the final source without importing
+    the transformer (which would create a dependency cycle).
+    """
+    ordered = sorted(edits, key=lambda edit: (edit.start, edit.end))
+    previous_end = -1
+    for edit in ordered:
+        if edit.start < 0 or edit.end <= edit.start or edit.end > len(source):
+            raise ValueError("Source edit range is outside the source or is empty")
+        if edit.start < previous_end:
+            raise ValueError(
+                "Source edits overlap or are nested; refusing an ambiguous rewrite"
+            )
+        previous_end = edit.end
+
+    pieces: list[str] = []
+    cursor = 0
+    for edit in ordered:
+        pieces.append(source[cursor:edit.start])
+        pieces.append(edit.replacement)
+        cursor = edit.end
+    pieces.append(source[cursor:])
+    return "".join(pieces)
+
+
+def _byte_to_char_idx(line: str, byte_offset: int) -> int:
+    """Convert a UTF-8 byte offset from ast.col_offset to a character index."""
+    encoded = line.encode("utf-8")
+    if byte_offset >= len(encoded):
+        return len(line)
+    return len(encoded[:byte_offset].decode("utf-8"))
+
+
+def _line_starts(source: str) -> list[int]:
+    """Return character offsets at the start of each physical source line.
+
+    CPython treats ``\\r\\n``, ``\\n``, and a lone ``\\r`` as line endings when
+    assigning AST line numbers.  The table must match that numbering exactly;
+    ``str.splitlines`` is not suitable because it also splits on form feed and
+    other Unicode separators that the tokenizer does not treat as newlines.
+    """
+    starts = [0]
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char == "\r":
+            if index + 1 < length and source[index + 1] == "\n":
+                index += 2
+            else:
+                index += 1
+            starts.append(index)
+        elif char == "\n":
+            index += 1
+            starts.append(index)
+        else:
+            index += 1
+    return starts
+
+
+def _line_content_end(source: str, line_start: int) -> int:
+    """Return the offset of the line's newline sequence, or ``len(source)``.
+
+    Recognizes ``\\r\\n``, ``\\n``, and a lone ``\\r`` so the content range
+    excludes exactly the same newline sequence CPython assigns to the line.
+    """
+    index = line_start
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char == "\r" or char == "\n":
+            return index
+        index += 1
+    return length
+
+
+def _node_offsets(source: str, node: ast.AST) -> tuple[int, int]:
+    """Return exact character offsets for an AST node in ``source``."""
+    starts = _line_starts(source)
+    lineno = getattr(node, "lineno", None)
+    end_lineno = getattr(node, "end_lineno", None)
+    col_offset = getattr(node, "col_offset", None)
+    end_col_offset = getattr(node, "end_col_offset", None)
+    if not isinstance(lineno, int) or not isinstance(end_lineno, int):
+        raise ValueError("AST node has no source location")
+    if not isinstance(col_offset, int) or not isinstance(end_col_offset, int):
+        raise ValueError("AST node has no source column information")
+    if lineno < 1 or end_lineno < lineno or end_lineno > len(starts):
+        raise ValueError("AST node source location is outside source")
+
+    start_line = source[starts[lineno - 1]:_line_content_end(source, starts[lineno - 1])]
+    end_line_start = starts[end_lineno - 1]
+    end_line = source[end_line_start:_line_content_end(source, end_line_start)]
+    start = starts[lineno - 1] + _byte_to_char_idx(start_line, col_offset)
+    end = end_line_start + _byte_to_char_idx(end_line, end_col_offset)
+    if start > end:
+        raise ValueError("AST node source range is invalid")
+    return start, end
+
+
+def _expected_edit_range(
+    candidate: CandidatePattern, original_source: str
+) -> tuple[int, int]:
+    """Return the exact source range the transformer uses for a candidate."""
+    if candidate.rule_id is RuleID.LIST_TO_SET_IN:
+        list_node = candidate.metadata.get("list_node")
+        if not isinstance(list_node, ast.List):
+            raise ValueError("Candidate is not backed by a list literal")
+        return _node_offsets(original_source, list_node)
+
+    if candidate.rule_id is RuleID.IDENTITY_COMPARE:
+        compare_node = candidate.metadata.get("compare_node")
+        if not isinstance(compare_node, ast.Compare):
+            raise ValueError("Candidate is not backed by a comparison node")
+        return _node_offsets(original_source, compare_node)
+
+    # Whole-statement rules replace the candidate's statement lines, matching
+    # the transformer's source-preserving edit construction.
+    starts = _line_starts(original_source)
+    if (
+        candidate.lineno < 1
+        or candidate.end_lineno < candidate.lineno
+        or candidate.end_lineno > len(starts)
+    ):
+        raise ValueError("Candidate source location is outside the original source")
+    start = starts[candidate.lineno - 1]
+    end = _line_content_end(original_source, starts[candidate.end_lineno - 1])
+    return start, end
 
 
 @dataclass(frozen=True)
@@ -57,6 +215,12 @@ class EquivalenceVerifier:
     def _normalize_code_for_parsing(code: str) -> str:
         """Normalize snippet indentation before parsing."""
         return textwrap.dedent(code).strip()
+
+    @staticmethod
+    def _normalize_code_for_comparison(code: str) -> str:
+        """Normalize indentation and line endings for exact edit comparison."""
+        normalized = code.replace("\r\n", "\n").replace("\r", "\n")
+        return textwrap.dedent(normalized).strip()
 
     @staticmethod
     def _wrap_for_compilation(code: str) -> str:
@@ -154,12 +318,13 @@ class EquivalenceVerifier:
         if not verified:
             return VerificationResult(False, notes)
 
-        evidence = VerificationEvidence._issue(
+        evidence = _issue_evidence(
+            token=_EVIDENCE_ISSUER_TOKEN,
             rule_id=fresh_candidate.rule_id,
             original_source=source_code,
-            # This is finalized to the complete transformed file after
-            # splicing.  The temporary binding is the verified snippet and is
-            # not valid for application until finalize_evidence is called.
+            # Provisional evidence is bound to the verified snippet.  It must be
+            # finalized to the complete transformed file before application;
+            # the finalized bit is sealed into the evidence fingerprint.
             transformed_source=transformed_code,
             lineno=fresh_candidate.lineno,
             end_lineno=fresh_candidate.end_lineno,
@@ -174,6 +339,7 @@ class EquivalenceVerifier:
                 f"Verified: static {fresh_candidate.rule_id.value} checks passed; "
                 "runtime behavior was not executed or exhaustively proven"
             ),
+            finalized=False,
         )
         return VerificationResult(True, evidence.notes, evidence)
 
@@ -244,17 +410,122 @@ class EquivalenceVerifier:
         candidate: CandidatePattern,
         original_source: str,
         transformed_source: str,
+        *,
+        edit: _SourceEditLike,
     ) -> VerificationEvidence:
-        """Bind already-issued evidence to final complete source output.
+        """Bind already-issued evidence to the exact final source output.
 
         This is an internal transformer boundary.  It cannot create evidence
-        from caller assertions; it only rebinds sealed evidence after checking
-        the original digest and candidate identity.
+        from caller assertions.  The caller must supply the exact source edit
+        that produced ``transformed_source`` from ``original_source``; evidence
+        is reissued as finalized only after that edit has been checked against
+        the verified candidate and the final source has been reconstructed
+        exactly.
         """
-        if not isinstance(evidence, VerificationEvidence):
-            raise TypeError("finalize_evidence requires sealed VerificationEvidence")
-        if not isinstance(candidate, CandidatePattern):
-            raise TypeError("finalize_evidence requires a CandidatePattern")
+        return self.finalize_evidence_set(
+            [(evidence, candidate, edit)],
+            original_source,
+            transformed_source,
+        )[0]
+
+    def finalize_evidence_set(
+        self,
+        entries: Sequence[
+            tuple[VerificationEvidence, CandidatePattern, _SourceEditLike]
+        ],
+        original_source: str,
+        transformed_source: str,
+    ) -> list[VerificationEvidence]:
+        """Validate and finalize evidence for every accepted source edit.
+
+        Every edit must match its verified candidate and all edits together
+        must reconstruct exactly the supplied final source.  Evidence is
+        reissued as finalized only after every entry has passed validation.
+        """
+        if not isinstance(original_source, str) or not isinstance(
+            transformed_source, str
+        ):
+            raise TypeError("finalize_evidence_set requires exact source strings")
+        if not entries:
+            raise ValueError("finalize_evidence_set requires at least one entry")
+
+        validated: list[
+            tuple[VerificationEvidence, CandidatePattern, _SourceEditLike]
+        ] = []
+        for entry in entries:
+            if not isinstance(entry, tuple) or len(entry) != 3:
+                raise TypeError(
+                    "Each finalize entry must be an (evidence, candidate, edit) tuple"
+                )
+            evidence, candidate, edit = entry
+            if not isinstance(evidence, VerificationEvidence):
+                raise TypeError(
+                    "finalize_evidence requires sealed VerificationEvidence"
+                )
+            if not isinstance(candidate, CandidatePattern):
+                raise TypeError("finalize_evidence requires a CandidatePattern")
+            if not evidence._integrity_ok():
+                raise ValueError("Evidence failed its integrity check")
+
+            fresh_candidate = self._find_candidate_for_claim(
+                original_source, candidate
+            )
+            if fresh_candidate is None:
+                raise ValueError(
+                    "Candidate does not belong to the supplied original source"
+                )
+
+            self._validate_evidence_edit(
+                evidence, fresh_candidate, original_source, edit
+            )
+            validated.append((evidence, fresh_candidate, edit))
+
+        edits = [edit for _, _, edit in validated]
+        try:
+            reconstructed = _apply_source_edits(original_source, edits)
+        except Exception as exc:  # noqa: BLE001 - untrusted edits fail closed
+            raise ValueError(f"Source edits are invalid: {exc}") from exc
+        if reconstructed != transformed_source:
+            raise ValueError(
+                "Final transformed source does not match the verified source edits"
+            )
+
+        try:
+            ast.parse(transformed_source)
+        except SyntaxError as exc:
+            raise ValueError(
+                f"Final transformed source is not valid Python: {exc}"
+            ) from exc
+
+        return [
+            _issue_evidence(
+                token=_EVIDENCE_ISSUER_TOKEN,
+                rule_id=evidence.rule_id,
+                original_source=original_source,
+                transformed_source=transformed_source,
+                lineno=evidence.lineno,
+                end_lineno=evidence.end_lineno,
+                original_code=evidence.original_code,
+                transformed_code=evidence.transformed_code,
+                target_variable=evidence.target_variable,
+                hazards=evidence.hazards,
+                policy_status=evidence.policy_status,
+                policy_reason=evidence.policy_reason,
+                verification_mode=evidence.verification_mode,
+                notes=evidence.notes,
+                finalized=True,
+            )
+            for evidence, _, _ in validated
+        ]
+
+    def _validate_evidence_edit(
+        self,
+        evidence: VerificationEvidence,
+        candidate: CandidatePattern,
+        original_source: str,
+        edit: _SourceEditLike,
+    ) -> None:
+        """Check that one source edit exactly matches verified evidence."""
         if evidence.rule_id is not candidate.rule_id:
             raise ValueError("Evidence rule does not match candidate")
         if evidence.lineno != candidate.lineno:
@@ -265,11 +536,153 @@ class EquivalenceVerifier:
             raise ValueError("Evidence original code does not match candidate")
         if evidence.original_source_digest != _digest(original_source):
             raise ValueError("Evidence original source digest does not match")
+
+        if evidence.rule_id is not edit.rule_id:
+            raise ValueError("Source edit rule does not match evidence")
+        if evidence.lineno != edit.lineno or evidence.end_lineno != edit.end_lineno:
+            raise ValueError("Source edit location does not match evidence")
+        if not isinstance(edit.start, int) or not isinstance(edit.end, int):
+            raise TypeError("Source edit offsets must be integers")
+        if not isinstance(edit.replacement, str):
+            raise TypeError("Source edit replacement must be a string")
+        if (
+            edit.start < 0
+            or edit.end <= edit.start
+            or edit.end > len(original_source)
+        ):
+            raise ValueError(
+                "Source edit range is outside the original source or is empty"
+            )
+
+        expected_start, expected_end = _expected_edit_range(candidate, original_source)
+        if edit.start != expected_start or edit.end != expected_end:
+            raise ValueError(
+                "Source edit range does not match the verified candidate location"
+            )
+
+        original_segment = original_source[edit.start:edit.end]
+        if evidence.rule_id is RuleID.LIST_TO_SET_IN:
+            self._validate_list_to_set_in_edit(
+                evidence, candidate, original_source, edit, original_segment
+            )
+            return
+
+        normalized_original = self._normalize_code_for_comparison(original_segment)
+        if normalized_original != self._normalize_code_for_comparison(
+            candidate.original_code
+        ):
+            raise ValueError(
+                "Source edit does not replace the verified original code"
+            )
+        normalized_replacement = self._normalize_code_for_comparison(
+            edit.replacement
+        )
+        if normalized_replacement != self._normalize_code_for_comparison(
+            evidence.transformed_code
+        ):
+            raise ValueError(
+                "Source edit replacement does not match the verified transformation"
+            )
+
+    def _validate_list_to_set_in_edit(
+        self,
+        evidence: VerificationEvidence,
+        candidate: CandidatePattern,
+        original_source: str,
+        edit: _SourceEditLike,
+        original_segment: str,
+    ) -> None:
+        """Check the LIST_TO_SET_IN list-literal replacement exactly."""
+        list_node = candidate.metadata.get("list_node")
+        if not isinstance(list_node, ast.List):
+            raise ValueError("Candidate is not backed by a list literal")
+
+        expected_start, expected_end = _node_offsets(original_source, list_node)
+        if edit.start != expected_start or edit.end != expected_end:
+            raise ValueError(
+                "Source edit range does not match the verified list literal location"
+            )
+
+        expected_segment = ast.get_source_segment(original_source, list_node)
+        if expected_segment is None:
+            raise ValueError("Could not recover the verified list literal source")
+        if original_segment != expected_segment:
+            raise ValueError(
+                "Source edit range does not match the verified list literal"
+            )
+
+        compare_node = candidate.metadata.get("compare_node")
+        if not isinstance(compare_node, ast.Compare):
+            raise ValueError("Candidate is not backed by a comparison node")
+        if (
+            len(compare_node.comparators) != 1
+            or compare_node.comparators[0] is not list_node
+        ):
+            raise ValueError(
+                "Candidate list literal is not the verified comparison operand"
+            )
+        compare_segment = ast.get_source_segment(original_source, compare_node)
+        if compare_segment is None or self._normalize_code_for_comparison(
+            compare_segment
+        ) != self._normalize_code_for_comparison(candidate.original_code):
+            raise ValueError(
+                "Source edit location does not match the verified comparison"
+            )
+
+        seen: set[str] = set()
+        unique_elts: list[ast.expr] = []
+        for elt in list_node.elts:
+            key = ast.dump(elt)
+            if key not in seen:
+                seen.add(key)
+                unique_elts.append(elt)
+        set_node = ast.Set(elts=unique_elts)
+        ast.fix_missing_locations(set_node)
+        if edit.replacement != ast.unparse(set_node):
+            raise ValueError(
+                "Source edit replacement does not match the verified set literal"
+            )
+
         try:
-            ast.parse(transformed_source)
+            transformed_expr = ast.parse(
+                self._normalize_code_for_parsing(evidence.transformed_code),
+                mode="eval",
+            ).body
         except SyntaxError as exc:
-            raise ValueError(f"Final transformed source is not valid Python: {exc}") from exc
-        return evidence._with_transformed_source(transformed_source)
+            raise ValueError(
+                f"Evidence transformed code is not valid Python: {exc}"
+            ) from exc
+        if not isinstance(transformed_expr, ast.Compare):
+            raise ValueError("Evidence transformed code must be a comparison")
+        if (
+            len(transformed_expr.ops) != 1
+            or len(transformed_expr.comparators) != 1
+        ):
+            raise ValueError(
+                "Evidence transformed code must have exactly one comparison operand"
+            )
+        transformed_comparator = transformed_expr.comparators[0]
+        if not isinstance(transformed_comparator, ast.Set):
+            raise ValueError("Evidence transformed code must use a set literal")
+        if ast.unparse(transformed_comparator) != edit.replacement:
+            raise ValueError(
+                "Evidence transformed code does not match the source edit replacement"
+            )
+
+        left_node = candidate.metadata.get("left_node")
+        op_node = candidate.metadata.get("op_node")
+        if not isinstance(left_node, ast.expr) or not isinstance(
+            op_node, (ast.In, ast.NotIn)
+        ):
+            raise ValueError("Candidate comparison metadata is incomplete")
+        if ast.dump(transformed_expr.left) != ast.dump(left_node):
+            raise ValueError(
+                "Evidence transformed code does not match the verified left operand"
+            )
+        if type(transformed_expr.ops[0]) is not type(op_node):
+            raise ValueError(
+                "Evidence transformed code does not match the verified operator"
+            )
 
     def verify_snippet_equivalence(
         self,

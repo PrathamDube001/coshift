@@ -12,6 +12,7 @@ from kimiko.models import (
     VerificationEvidence,
     VerificationMode,
 )
+from tests.helpers import issue_test_evidence
 
 
 def _sealed_evidence(
@@ -20,7 +21,7 @@ def _sealed_evidence(
     transformed_source: str,
 ) -> VerificationEvidence:
     """Create test-only sealed evidence for model behavior tests."""
-    return VerificationEvidence._issue(
+    return issue_test_evidence(
         rule_id=proposal.rule_id,
         original_source=original_source,
         transformed_source=transformed_source,

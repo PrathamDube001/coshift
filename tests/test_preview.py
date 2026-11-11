@@ -14,7 +14,7 @@ from kimiko.models import (
     VerificationMode,
 )
 from kimiko.preview import PreviewGenerator
-from tests.helpers import make_test_transformer
+from tests.helpers import issue_test_evidence, make_test_transformer
 
 ORIGINAL_LOOP = "result = []\nfor x in items:\n    result.append(x * 2)"
 TRANSFORMED_LOOP = "result = [x * 2 for x in items]"
@@ -25,7 +25,7 @@ def _sealed_evidence(
     original_source: str,
     transformed_source: str,
 ) -> VerificationEvidence:
-    return VerificationEvidence._issue(
+    return issue_test_evidence(
         rule_id=proposal.rule_id,
         original_source=original_source,
         transformed_source=transformed_source,

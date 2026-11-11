@@ -1,8 +1,9 @@
 """Tests for the central deny-by-default policy gate.
 
-All registered rules are quarantined in M0.1-M0.5.  These tests prove that
-mutable proposal fields cannot authorize application and that direct library
-entry points cannot bypass the gate.
+``LIST_TO_SET_IN`` is production-qualified and enabled by default; the other
+six registered rules remain quarantined.  These tests prove that mutable
+proposal fields cannot authorize application and that direct library entry
+points cannot bypass the gate.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from kimiko.policy import PolicyViolation, RulePolicy
 from kimiko.rules import RULE_SPECS
 from kimiko.transformer import CodeTransformer
 from kimiko.verifier import EquivalenceVerifier
-from tests.helpers import make_test_policy
+from tests.helpers import issue_test_evidence, make_test_policy
 
 SAFE_LOOP = "result = []\nfor x in items:\n    result.append(x * 2)"
 
@@ -49,7 +50,7 @@ def _proposal(source: str = SAFE_LOOP) -> OptimizationProposal:
 
 def _sealed_evidence(proposal: OptimizationProposal, source: str) -> VerificationEvidence:
     """Test-only access to the verifier-issued evidence constructor."""
-    return VerificationEvidence._issue(
+    return issue_test_evidence(
         rule_id=proposal.rule_id,
         original_source=source,
         transformed_source=proposal.transformed_code,
@@ -69,19 +70,27 @@ def _sealed_evidence(proposal: OptimizationProposal, source: str) -> Verificatio
 class TestRulePolicy:
     """Rule enablement and verification-mode decisions."""
 
-    def test_default_policy_disables_every_rule(self):
+    def test_default_policy_enables_only_list_to_set_in(self):
         policy = RulePolicy.default()
         for rule_id in RuleID:
             decision = policy.evaluate_rule(rule_id)
-            assert decision.allowed is False
-            assert RULE_SPECS[rule_id].maturity is RuleMaturity.QUARANTINED
-            assert decision.status is PolicyStatus.RULE_QUARANTINED
+            if rule_id is RuleID.LIST_TO_SET_IN:
+                assert decision.allowed is True
+                assert decision.status is PolicyStatus.ALLOWED
+            else:
+                assert decision.allowed is False
+                assert RULE_SPECS[rule_id].maturity is RuleMaturity.QUARANTINED
+                assert decision.status is PolicyStatus.RULE_QUARANTINED
 
-    def test_every_rule_is_quarantined(self):
+    def test_only_list_to_set_in_is_stable(self):
         for rule_id in RuleID:
             spec = RULE_SPECS[rule_id]
-            assert spec.maturity is RuleMaturity.QUARANTINED
-            assert spec.default_enabled is False
+            if rule_id is RuleID.LIST_TO_SET_IN:
+                assert spec.maturity is RuleMaturity.STABLE
+                assert spec.default_enabled is True
+            else:
+                assert spec.maturity is RuleMaturity.QUARANTINED
+                assert spec.default_enabled is False
 
     def test_explicitly_requesting_a_quarantined_rule_is_rejected(self):
         policy = RulePolicy(enabled_rules=frozenset({RuleID.LOOP_TO_COMP}))

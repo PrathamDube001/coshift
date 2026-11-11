@@ -199,6 +199,17 @@ class RulePolicy:
                 rule_id=proposal.rule_id,
             )
 
+        if not evidence.is_finalized:
+            return PolicyDecision(
+                allowed=False,
+                status=PolicyStatus.INSUFFICIENT_EVIDENCE,
+                reason=(
+                    "Application requires finalized verification evidence; "
+                    "provisional snippet evidence is not authorization"
+                ),
+                rule_id=proposal.rule_id,
+            )
+
         if original_source is None or transformed_source is None:
             return PolicyDecision(
                 allowed=False,

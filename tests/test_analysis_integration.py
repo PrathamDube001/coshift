@@ -428,7 +428,7 @@ class TestAnalyzeConfirmedSelection:
         assert run_result.other_errors == 0
 
     def test_analyze_quarantined_rules_blocked(self, tmp_path: Path) -> None:
-        """All proposals show policy_status=rule_quarantined."""
+        """The quarantined loop proposal shows policy_status=rule_quarantined."""
         root = tmp_path / "project"
         root.mkdir()
         # Loop that would be optimized if not quarantined
@@ -495,7 +495,7 @@ class TestAnalyzeConfirmedSelection:
         assert run_result.selected_files == 2
         assert run_result.successfully_analyzed == 2
         assert run_result.total_proposals >= 1  # At least the loop candidate
-        assert run_result.total_safe == 0  # All quarantined
+        assert run_result.total_safe == 0  # Quarantined loop rule
         assert run_result.total_blocked >= 1
 
     def test_analyze_per_file_errors_displayed(self, tmp_path: Path) -> None:

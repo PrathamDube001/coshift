@@ -17,12 +17,12 @@ from kimiko.models import (
     PolicyStatus,
     RuleID,
     RuleMaturity,
-    VerificationEvidence,
     VerificationMode,
 )
 from kimiko.policy import RulePolicy
 from kimiko.rules import iter_rule_specs
 from kimiko.transformer import CodeTransformer
+from tests.helpers import issue_test_evidence
 
 _ISOLATION_ROOT = Path(kimiko.__file__).parent / "isolation"
 _CORE_FILES = sorted(Path(kimiko.__file__).parent.glob("*.py"))
@@ -370,11 +370,27 @@ def test_normal_cli_dependency_does_not_reference_isolation() -> None:
     assert "NullIsolationBackend" not in source
 
 
-def test_all_seven_rules_remain_quarantined() -> None:
+def test_only_list_to_set_in_is_promoted() -> None:
+    spec = next(
+        spec
+        for spec in iter_rule_specs()
+        if spec.rule_id is RuleID.LIST_TO_SET_IN
+    )
+    assert spec.maturity is RuleMaturity.STABLE
+    assert spec.default_enabled is True
+
+    decision = RulePolicy.default().evaluate_rule(RuleID.LIST_TO_SET_IN)
+    assert decision.allowed is True
+    assert decision.status is PolicyStatus.ALLOWED
+
+
+def test_other_six_rules_remain_quarantined() -> None:
     specs = iter_rule_specs()
     assert len(specs) == 7
     policy = RulePolicy.default()
     for spec in specs:
+        if spec.rule_id is RuleID.LIST_TO_SET_IN:
+            continue
         assert spec.maturity is RuleMaturity.QUARANTINED
         assert spec.default_enabled is False
         decision = policy.evaluate_rule(spec.rule_id)
@@ -406,7 +422,7 @@ def test_dynamic_evidence_cannot_authorize_application() -> None:
         policy_reason="",
         verification_mode=VerificationMode.STATIC,
     )
-    evidence = VerificationEvidence._issue(
+    evidence = issue_test_evidence(
         rule_id=proposal.rule_id,
         original_source=original,
         transformed_source=transformed,
@@ -459,7 +475,7 @@ def test_static_evidence_remains_the_application_authority() -> None:
         policy_reason="",
         verification_mode=VerificationMode.STATIC,
     )
-    evidence = VerificationEvidence._issue(
+    evidence = issue_test_evidence(
         rule_id=proposal.rule_id,
         original_source=original,
         transformed_source=transformed,

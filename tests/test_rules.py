@@ -26,10 +26,20 @@ class TestRuleRegistry:
         assert len(specs) == len(RuleID)
         assert [spec.rule_id for spec in specs] == list(RuleID)
 
-    def test_all_rules_are_disabled_by_default(self):
-        for spec in RULE_SPECS.values():
+    def test_only_list_to_set_in_is_stable_and_default_enabled(self):
+        stable = [
+            spec for spec in RULE_SPECS.values()
+            if spec.maturity is RuleMaturity.STABLE
+        ]
+        assert [spec.rule_id for spec in stable] == [RuleID.LIST_TO_SET_IN]
+        assert RULE_SPECS[RuleID.LIST_TO_SET_IN].default_enabled is True
+
+        for rule_id in RuleID:
+            if rule_id is RuleID.LIST_TO_SET_IN:
+                continue
+            spec = RULE_SPECS[rule_id]
+            assert spec.maturity is RuleMaturity.QUARANTINED
             assert spec.default_enabled is False
-            assert spec.maturity is not RuleMaturity.STABLE
 
     def test_every_rule_has_complete_metadata(self):
         for spec in RULE_SPECS.values():

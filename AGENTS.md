@@ -53,7 +53,7 @@ kimiko/
 
 ## Development Rules
 1. **Every transformation rule MUST be gated by `rules.py`, `policy.py`, `safety.py`, AND `verifier.py`**
-   - All existing rules are disabled by default; quarantined rules are never applied
+   - Only production-qualified rules may be enabled by default; all other existing rules are disabled by default; quarantined rules are never applied
    - Unknown rules, missing metadata, and unavailable verification modes fail closed
    - No optimization is applied unless `is_applicable` is true (policy-cleared, safe, verified)
    - `transformer.py` must check policy before generating code

@@ -60,11 +60,11 @@ def analyze_code(
 ) -> AnalysisResult:
     """Analyze Python source code and return optimization proposals.
 
-    By default, every transformation rule is disabled.  No rule is currently
-    eligible for opt-in: all registered rules are quarantined until their proof
-    obligations are satisfied.  Analysis and diagnostics still run for
-    quarantined rules; only transformation, verification, and application are
-    gated.
+    ``LIST_TO_SET_IN`` is production-qualified and enabled by default.  The
+    other six registered rules remain quarantined and cannot be enabled until
+    their proof obligations are satisfied.  Analysis and diagnostics still run
+    for quarantined rules; only transformation, verification, and application
+    are gated.
 
     Args:
         source_code: The Python source code to analyze.

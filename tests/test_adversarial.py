@@ -32,7 +32,12 @@ from kimiko.transformer import (
     _SourceEdit,
 )
 from kimiko.verifier import EquivalenceVerifier
-from tests.helpers import candidate_for, make_test_transformer, make_test_verifier
+from tests.helpers import (
+    candidate_for,
+    issue_test_evidence,
+    make_test_transformer,
+    make_test_verifier,
+)
 
 
 def _proposal_for(source: str, rule_id: RuleID) -> OptimizationProposal:
@@ -139,7 +144,7 @@ class TestForgedTrustInputs:
     def test_evidence_does_not_validate_for_a_mutated_proposal(self):
         source = "result = []\nfor x in items:\n    result.append(x * 2)"
         proposal = _proposal_for(source, RuleID.LOOP_TO_COMP)
-        evidence = VerificationEvidence._issue(
+        evidence = issue_test_evidence(
             rule_id=proposal.rule_id,
             original_source=source,
             transformed_source=proposal.transformed_code,
@@ -173,11 +178,16 @@ class TestForgedTrustInputs:
         assert verified is False
         assert "element" in notes.lower()
 
-    def test_all_registered_rules_are_quarantined(self):
+    def test_only_list_to_set_in_is_promoted(self):
         assert len(RULE_SPECS) == len(RuleID)
         for rule_id in RuleID:
-            assert RULE_SPECS[rule_id].maturity.value == "quarantined"
-            assert RULE_SPECS[rule_id].default_enabled is False
+            spec = RULE_SPECS[rule_id]
+            if rule_id is RuleID.LIST_TO_SET_IN:
+                assert spec.maturity.value == "stable"
+                assert spec.default_enabled is True
+            else:
+                assert spec.maturity.value == "quarantined"
+                assert spec.default_enabled is False
 
 
 class TestLoopHazards:
@@ -424,28 +434,33 @@ class TestPublicBlocking:
     """M0.5: the public pipeline never reports H5-H7 as safe and verified."""
 
     @pytest.mark.parametrize(
-        "source, rule_id",
+        "source, rule_id, expected_policy_status",
         [
             (
                 "result = []\nfor x in items:\n    result.append(x * 2)",
                 RuleID.LOOP_TO_COMP,
+                PolicyStatus.RULE_QUARANTINED,
             ),
             (
                 "if key in d:\n    val = d[key]\nelse:\n    val = 0",
                 RuleID.DICT_GET,
+                PolicyStatus.RULE_QUARANTINED,
             ),
             (
                 "if x in [1, 2, 3]:\n    pass",
                 RuleID.LIST_TO_SET_IN,
+                PolicyStatus.ALLOWED,
             ),
         ],
     )
-    def test_default_pipeline_blocks_each_rule(self, source, rule_id):
+    def test_default_pipeline_blocks_each_rule(
+        self, source, rule_id, expected_policy_status
+    ):
         result = make_test_transformer().transform_source(source)
         assert result.transformed_source == source
         assert result.safe_proposals == []
         proposal = next(p for p in result.proposals if p.rule_id is rule_id)
-        assert proposal.policy_status is PolicyStatus.RULE_QUARANTINED
+        assert proposal.policy_status is expected_policy_status
         assert proposal.verified is False
         assert proposal.evidence is None
         assert proposal.is_applicable is False

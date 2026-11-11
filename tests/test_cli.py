@@ -243,7 +243,7 @@ class TestCLIApply:
 
 
 class TestCLIRules:
-    def test_rules_output_all_quarantined(self):
+    def test_rules_output_reflects_qualification(self):
         exit_code, stdout, stderr = run_cli(["rules"])
         assert exit_code == 0
         for value in [
@@ -256,7 +256,10 @@ class TestCLIRules:
             "identity_compare",
         ]:
             assert value in stdout
-        assert stdout.count("Maturity: quarantined") == 7
+        assert stdout.count("Maturity: quarantined") == 6
+        assert "Maturity: stable" in stdout
+        assert stdout.count("Default: enabled") == 1
+        assert stdout.count("Default: disabled") == 6
         assert "SCOPE_LEAK" in stdout
         assert "EAGER_EVALUATION_HAZARD" in stdout
         assert "UNHASHABLE_ELEMENT" in stdout
@@ -353,7 +356,9 @@ class TestCLIEndToEnd:
         assert "0 changes applied" in stdout
         assert file_path.read_text() == LOOP_SOURCE
 
-    def test_all_three_rules_remain_blocked(self, tmp_path: Path):
+    def test_quarantined_rules_stay_blocked_and_list_to_set_in_unsafe_is_blocked(
+        self, tmp_path: Path
+    ):
         source = (
             LOOP_SOURCE
             + "\nif key in d:\n    val = d[key]\nelse:\n    val = 0\n"
@@ -370,7 +375,17 @@ class TestCLIEndToEnd:
         assert data["summary"]["safe_verified_count"] == 0
         assert len(data["proposals"]) == 3
         assert all(p["applicable"] is False for p in data["proposals"])
-        assert all(p["policy_status"] == "rule_quarantined" for p in data["proposals"])
+        by_rule = {p["rule_id"]: p for p in data["proposals"]}
+        assert (
+            by_rule["loop_to_comprehension"]["policy_status"]
+            == "rule_quarantined"
+        )
+        assert (
+            by_rule["dict_get_default"]["policy_status"]
+            == "rule_quarantined"
+        )
+        assert by_rule["list_to_set_in"]["policy_status"] == "allowed"
+        assert by_rule["list_to_set_in"]["verified"] is False
 
 
 class TestCLIDirectoryScanning:

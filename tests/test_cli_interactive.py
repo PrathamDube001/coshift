@@ -842,9 +842,9 @@ class TestInteractiveApplySecurity:
     ) -> None:
         """Declining Apply at the confirmation prompt leaves files unchanged.
 
-        Since all rules are quarantined, there are no safe proposals to apply.
-        The test verifies that when there are no safe optimizations, the file
-        remains unchanged and the user is informed.
+        Since the loop-to-comprehension rule is quarantined, there are no safe
+        proposals to apply.  The test verifies that when there are no safe
+        optimizations, the file remains unchanged and the user is informed.
         """
         root = _make_project(tmp_path)
         monkeypatch.chdir(root)
@@ -875,13 +875,13 @@ class TestInteractiveApplySecurity:
         root.mkdir()
         # Use a source that will have a safe proposal when rules are enabled
         # For now, we test the mechanism by mocking the review
-        # Since rules are quarantined, we test the source change detection
+        # Since the loop rule is quarantined, we test the source change detection
         (root / "main.py").write_text("x = 1\n", encoding="utf-8")
         before = (root / "main.py").read_bytes()
         monkeypatch.chdir(root)
         _install_answers(monkeypatch, ["1", "y", "a", "y", "q"])
 
-        # No safe proposals are found because production rules remain quarantined.
+        # No safe proposals are found because the loop rule remains quarantined.
         # The important thing is that the file is unchanged
         exit_code = cli.main([])
 
@@ -905,7 +905,7 @@ class TestInteractiveApplySecurity:
 
         exit_code = cli.main([])
 
-        # File should be unchanged since no safe proposals (quarantined rules)
+        # File should be unchanged since no safe proposals (quarantined loop rule)
         assert exit_code == 0
         assert (root / "main.py").read_bytes() == before
 

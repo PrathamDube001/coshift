@@ -1,6 +1,7 @@
 """Tests for the conservative transformer boundary and source editing.
 
-All production rules are quarantined and remain blocked under the production
+``LIST_TO_SET_IN`` is production-qualified and enabled by default; the other
+six production rules remain quarantined and blocked under the production
 default policy.  Tests use a narrowly scoped test-only policy where necessary
 to exercise evidence attachment; private pure renderers and the exact
 source-edit utility are tested directly so implementation regressions are
@@ -148,22 +149,44 @@ class TestPublicTransformationBoundary:
     """No public transformation may bypass quarantine or evidence."""
 
     @pytest.mark.parametrize(
-        "rule_id, source",
+        "rule_id, source, expected_status",
         [
-            (RuleID.LOOP_TO_COMP, "result = []\nfor x in items:\n    result.append(x * 2)"),
-            (RuleID.DICT_GET, "if key in d:\n    val = d[key]\nelse:\n    val = 0"),
-            (RuleID.LIST_TO_SET_IN, "if x in [1, 2, 3]:\n    pass"),
-            (RuleID.SET_COMP, "s = set()\nfor x in items:\n    s.add(x)"),
-            (RuleID.DICT_COMP, "d = {}\nfor k, v in items:\n    d[k] = v"),
+            (
+                RuleID.LOOP_TO_COMP,
+                "result = []\nfor x in items:\n    result.append(x * 2)",
+                PolicyStatus.RULE_QUARANTINED,
+            ),
+            (
+                RuleID.DICT_GET,
+                "if key in d:\n    val = d[key]\nelse:\n    val = 0",
+                PolicyStatus.RULE_QUARANTINED,
+            ),
+            (
+                RuleID.LIST_TO_SET_IN,
+                "if x in [1, 2, 3]:\n    pass",
+                PolicyStatus.ALLOWED,
+            ),
+            (
+                RuleID.SET_COMP,
+                "s = set()\nfor x in items:\n    s.add(x)",
+                PolicyStatus.RULE_QUARANTINED,
+            ),
+            (
+                RuleID.DICT_COMP,
+                "d = {}\nfor k, v in items:\n    d[k] = v",
+                PolicyStatus.RULE_QUARANTINED,
+            ),
         ],
     )
-    def test_transform_candidate_is_blocked_for_every_rule(self, rule_id, source):
+    def test_transform_candidate_is_blocked_for_every_rule(
+        self, rule_id, source, expected_status
+    ):
         candidate = candidate_for(source, rule_id)
         transformer = make_test_transformer()
         with pytest.raises(PolicyViolation) as exc_info:
             transformer.transform_candidate(candidate)
         assert exc_info.value.decision.allowed is False
-        assert exc_info.value.decision.status is PolicyStatus.RULE_QUARANTINED
+        assert exc_info.value.decision.status is expected_status
 
     def test_transform_candidate_requires_exact_source(self):
         candidate = candidate_for(

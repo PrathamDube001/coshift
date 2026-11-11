@@ -4,9 +4,10 @@ This directory contains small, analysis-only examples. They are not executed by
 the automated test suite and are not claims that a transformation is safe or
 enabled.
 
-The current production policy quarantines all seven transformation rules, so an
-example can demonstrate candidate detection and blocking behavior but cannot
-produce an applicable transformation through the public gate.
+`LIST_TO_SET_IN` is production-qualified and enabled by default within its
+literal-only domain. The other six transformation rules remain quarantined, so
+their examples can demonstrate candidate detection and blocking behavior but
+cannot produce an applicable transformation through the public gate.
 
 Try an example from the repository root:
 

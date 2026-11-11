@@ -16,10 +16,16 @@ from kimiko.models import (
     OptimizationProposal,
     PolicyStatus,
     RuleID,
+    SafetyHazard,
     VerificationEvidence,
     VerificationMode,
 )
-from tests.helpers import candidate_for, make_test_transformer, make_test_verifier
+from tests.helpers import (
+    candidate_for,
+    issue_test_evidence,
+    make_test_transformer,
+    make_test_verifier,
+)
 
 
 def _candidate(source: str, rule_id: RuleID):
@@ -56,7 +62,7 @@ def _issue_evidence(
     *,
     end_lineno: int | None = None,
 ) -> VerificationEvidence:
-    return VerificationEvidence._issue(
+    return issue_test_evidence(
         rule_id=proposal.rule_id,
         original_source=original_source,
         transformed_source=transformed_source,
@@ -422,27 +428,53 @@ class TestEvidenceContract:
         proposal.evidence = evidence
         assert evidence.validates(proposal, "source", proposal.transformed_code) is True
 
-        from dataclasses import replace
-
-        hazardous = replace(
-            evidence,
-            hazards=(),
+        hazardous = issue_test_evidence(
+            rule_id=proposal.rule_id,
+            original_source="source",
+            transformed_source=proposal.transformed_code,
+            lineno=proposal.lineno,
+            end_lineno=proposal.lineno,
+            original_code=proposal.original_code,
+            transformed_code=proposal.transformed_code,
+            target_variable=proposal.target_variable,
+            hazards=(SafetyHazard("TEST_HAZARD", "test hazard", 1),),
             policy_status=PolicyStatus.RULE_QUARANTINED,
         )
         proposal.evidence = hazardous
         assert hazardous.validates(proposal, "source", proposal.transformed_code) is False
 
+    def test_evidence_rejects_mutation_after_issuance(self):
+        proposal = _proposal(
+            "result = []\nfor x in items:\n    result.append(x * 2)",
+            RuleID.LOOP_TO_COMP,
+        )
+        evidence = _issue_evidence(proposal, "source", proposal.transformed_code)
+        proposal.evidence = evidence
+
+        from dataclasses import replace
+
+        with pytest.raises(ValueError, match="integrity"):
+            replace(evidence, transformed_code="other = [x for x in items]")
+        with pytest.raises(ValueError, match="integrity"):
+            replace(evidence, policy_status=PolicyStatus.RULE_QUARANTINED)
+
+        object.__setattr__(evidence, "transformed_code", "other = [x for x in items]")
+        assert evidence.validates(proposal, "source", proposal.transformed_code) is False
+
     def test_finalize_evidence_binds_complete_source(self):
         source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
         candidate = _candidate(source, RuleID.LOOP_TO_COMP)
-        rendered = make_test_transformer()._render_candidate(candidate)
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
         proposal = _proposal(source, RuleID.LOOP_TO_COMP, rendered)
         evidence = _issue_evidence(
             proposal, source, rendered, end_lineno=candidate.end_lineno
         )
         transformed_source = "result = [x * 2 for x in items]\n"
         final = make_test_verifier().finalize_evidence(
-            evidence, candidate, source, transformed_source
+            evidence, candidate, source, transformed_source, edit=edit
         )
         proposal.evidence = final
         assert final.validates(proposal, source, transformed_source) is True
@@ -450,7 +482,10 @@ class TestEvidenceContract:
     def test_finalize_evidence_rejects_original_source_mismatch(self):
         source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
         candidate = _candidate(source, RuleID.LOOP_TO_COMP)
-        rendered = make_test_transformer()._render_candidate(candidate)
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
         proposal = _proposal(source, RuleID.LOOP_TO_COMP, rendered)
         evidence = _issue_evidence(
             proposal, source, rendered, end_lineno=candidate.end_lineno
@@ -461,23 +496,95 @@ class TestEvidenceContract:
                 candidate,
                 source + "# changed\n",
                 rendered,
+                edit=edit,
             )
 
     def test_finalize_evidence_rejects_invalid_final_syntax(self):
         source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
         candidate = _candidate(source, RuleID.LOOP_TO_COMP)
-        rendered = make_test_transformer()._render_candidate(candidate)
-        proposal = _proposal(source, RuleID.LOOP_TO_COMP, rendered)
+        transformer = make_test_transformer()
+        proposal = _proposal(source, RuleID.LOOP_TO_COMP, "for x in:")
         evidence = _issue_evidence(
-            proposal, source, rendered, end_lineno=candidate.end_lineno
+            proposal,
+            source,
+            "for x in:",
+            end_lineno=candidate.end_lineno,
         )
+        edit = transformer._edit_for_candidate(candidate, "for x in:", source)
+        assert edit is not None
         with pytest.raises(ValueError, match="not valid Python"):
             make_test_verifier().finalize_evidence(
                 evidence,
                 candidate,
                 source,
-                "for x in:",
+                "for x in:\n",
+                edit=edit,
             )
+
+    def test_provisional_evidence_cannot_validate_for_application(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        proposal = _proposal(source, RuleID.LOOP_TO_COMP)
+        evidence = issue_test_evidence(
+            rule_id=proposal.rule_id,
+            original_source=source,
+            transformed_source=proposal.transformed_code,
+            lineno=proposal.lineno,
+            end_lineno=proposal.lineno,
+            original_code=proposal.original_code,
+            transformed_code=proposal.transformed_code,
+            target_variable=proposal.target_variable,
+            hazards=(),
+            policy_status=PolicyStatus.ALLOWED,
+            policy_reason="",
+            verification_mode=VerificationMode.STATIC,
+            notes="provisional",
+            finalized=False,
+        )
+        proposal.evidence = evidence
+
+        assert evidence.is_finalized is False
+        assert (
+            evidence.validates(proposal, source, proposal.transformed_code) is False
+        )
+
+    def test_finalized_status_is_integrity_protected(self):
+        from dataclasses import replace
+
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        proposal = _proposal(source, RuleID.LOOP_TO_COMP)
+        evidence = issue_test_evidence(
+            rule_id=proposal.rule_id,
+            original_source=source,
+            transformed_source=proposal.transformed_code,
+            lineno=proposal.lineno,
+            end_lineno=proposal.lineno,
+            original_code=proposal.original_code,
+            transformed_code=proposal.transformed_code,
+            target_variable=proposal.target_variable,
+            hazards=(),
+            policy_status=PolicyStatus.ALLOWED,
+            policy_reason="",
+            verification_mode=VerificationMode.STATIC,
+            notes="provisional",
+            finalized=False,
+        )
+        proposal.evidence = evidence
+
+        with pytest.raises(ValueError, match="integrity"):
+            replace(evidence, _finalized=True)
+
+        clone = replace(evidence)
+        assert clone.is_finalized is False
+        proposal.evidence = clone
+        assert clone.validates(proposal, source, proposal.transformed_code) is False
+
+        object.__setattr__(evidence, "_finalized", True)
+        assert evidence._integrity_ok() is False
+        assert evidence.is_finalized is False
+        proposal.evidence = evidence
+        assert (
+            evidence.validates(proposal, source, proposal.transformed_code) is False
+        )
 
 
 class TestVerifierFailClosed:
@@ -514,7 +621,7 @@ class TestVerifierFailClosed:
         assert verified is False
         assert "metadata" in notes.lower()
 
-    def test_policy_quarantine_precedes_structural_acceptance(self):
+    def test_safety_precedes_structural_acceptance(self):
         source = "x in [1, 2, 3]"
         candidate = _candidate(source, RuleID.LIST_TO_SET_IN)
         rendered = make_test_transformer()._render_candidate(candidate)
@@ -524,4 +631,4 @@ class TestVerifierFailClosed:
             candidate=candidate,
         )
         assert verified is False
-        assert "quarantined" in notes.lower()
+        assert "safety" in notes.lower()

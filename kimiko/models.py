@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import hmac
+import secrets
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-# This sentinel is intentionally module-private.  VerificationEvidence may only
-# be created by the verifier module through ``_issue``.  Python cannot protect
-# against arbitrary hostile code in the same process; this contract prevents
-# accidental or caller-controlled forgery through the public data model.
-_EVIDENCE_SEAL = object()
+# These capabilities are intentionally module-private.  VerificationEvidence
+# may only be created through ``_issue_evidence`` after the static verifier has
+# completed its checks.  Python cannot protect against arbitrary hostile code
+# in the same process; this contract prevents accidental or unsupported forgery
+# and rebinding through the public data model.
+_EVIDENCE_ISSUER_TOKEN = object()
+_EVIDENCE_KEY = secrets.token_bytes(32)
 
 
 def _digest_text(text: str) -> str:
@@ -74,6 +78,130 @@ class SafetyHazard:
     lineno: int
 
 
+def _canonical_hazards(hazards: tuple[SafetyHazard, ...]) -> str:
+    """Serialize hazards deterministically for the evidence fingerprint."""
+    return repr(
+        tuple(
+            (hazard.hazard_type, hazard.description, hazard.lineno)
+            for hazard in hazards
+        )
+    )
+
+
+def _evidence_fingerprint(
+    *,
+    rule_id: RuleID,
+    original_source_digest: str,
+    transformed_source_digest: str,
+    lineno: int,
+    end_lineno: int,
+    original_code: str,
+    transformed_code: str,
+    target_variable: str,
+    hazards: tuple[SafetyHazard, ...],
+    policy_status: PolicyStatus,
+    policy_reason: str,
+    verification_mode: VerificationMode,
+    notes: str,
+    finalized: bool,
+) -> str:
+    """Return an HMAC over every security-relevant evidence field.
+
+    This binds evidence to its exact contents.  It detects accidental or
+    unsupported mutation (including ``dataclasses.replace`` and
+    ``object.__setattr__``); it is not a substitute for in-process isolation.
+    """
+    fields = (
+        rule_id.value,
+        original_source_digest,
+        transformed_source_digest,
+        str(lineno),
+        str(end_lineno),
+        original_code,
+        transformed_code,
+        target_variable,
+        _canonical_hazards(hazards),
+        policy_status.value,
+        policy_reason,
+        verification_mode.value,
+        notes,
+        str(finalized),
+    )
+    payload = repr(fields).encode("utf-8")
+    return hmac.new(_EVIDENCE_KEY, payload, hashlib.sha256).hexdigest()
+
+
+def _issue_evidence(
+    *,
+    token: object,
+    rule_id: RuleID,
+    original_source: str,
+    transformed_source: str,
+    lineno: int,
+    end_lineno: int,
+    original_code: str,
+    transformed_code: str,
+    target_variable: str,
+    hazards: tuple[SafetyHazard, ...],
+    policy_status: PolicyStatus,
+    policy_reason: str,
+    verification_mode: VerificationMode,
+    notes: str,
+    finalized: bool,
+) -> VerificationEvidence:
+    """Issue sealed, fingerprinted evidence.
+
+    ``token`` is the module-private verifier capability.  This is internal
+    verifier-only API; callers must not be able to invoke it as a public
+    evidence constructor.
+
+    ``finalized`` is sealed into the fingerprint.  Only
+    ``finalize_evidence_set`` may issue finalized evidence after validating the
+    complete reconstructed source; ``verify_candidate`` issues provisional
+    evidence bound to the verified snippet.
+    """
+    if token is not _EVIDENCE_ISSUER_TOKEN:
+        raise TypeError(
+            "VerificationEvidence may only be issued by the static verifier"
+        )
+    original_source_digest = _digest_text(original_source)
+    transformed_source_digest = _digest_text(transformed_source)
+    fingerprint = _evidence_fingerprint(
+        rule_id=rule_id,
+        original_source_digest=original_source_digest,
+        transformed_source_digest=transformed_source_digest,
+        lineno=lineno,
+        end_lineno=end_lineno,
+        original_code=original_code,
+        transformed_code=transformed_code,
+        target_variable=target_variable,
+        hazards=hazards,
+        policy_status=policy_status,
+        policy_reason=policy_reason,
+        verification_mode=verification_mode,
+        notes=notes,
+        finalized=finalized,
+    )
+    return VerificationEvidence(
+        rule_id=rule_id,
+        original_source_digest=original_source_digest,
+        transformed_source_digest=transformed_source_digest,
+        lineno=lineno,
+        end_lineno=end_lineno,
+        original_code=original_code,
+        transformed_code=transformed_code,
+        target_variable=target_variable,
+        hazards=hazards,
+        policy_status=policy_status,
+        policy_reason=policy_reason,
+        verification_mode=verification_mode,
+        notes=notes,
+        _finalized=finalized,
+        _seal=_EVIDENCE_ISSUER_TOKEN,
+        _fingerprint=fingerprint,
+    )
+
+
 @dataclass(frozen=True)
 class VerificationEvidence:
     """Sealed evidence that one candidate was verified against exact sources.
@@ -98,56 +226,25 @@ class VerificationEvidence:
     policy_reason: str
     verification_mode: VerificationMode
     notes: str
+    _finalized: bool = field(default=False, repr=False, compare=False)
     _seal: object = field(default=None, repr=False, compare=False)
+    _fingerprint: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self._seal is not _EVIDENCE_SEAL:
+        if not isinstance(self._finalized, bool):
+            raise TypeError("VerificationEvidence finalized status must be a boolean")
+        if self._seal is not _EVIDENCE_ISSUER_TOKEN:
             raise TypeError(
                 "VerificationEvidence may only be issued by the static verifier"
             )
+        if not self._integrity_ok():
+            raise ValueError("VerificationEvidence integrity check failed")
 
-    @classmethod
-    def _issue(
-        cls,
-        *,
-        rule_id: RuleID,
-        original_source: str,
-        transformed_source: str,
-        lineno: int,
-        end_lineno: int,
-        original_code: str,
-        transformed_code: str,
-        target_variable: str,
-        hazards: tuple[SafetyHazard, ...],
-        policy_status: PolicyStatus,
-        policy_reason: str,
-        verification_mode: VerificationMode,
-        notes: str,
-    ) -> VerificationEvidence:
-        """Create sealed evidence.  This is internal verifier-only API."""
-        return cls(
-            rule_id=rule_id,
-            original_source_digest=_digest_text(original_source),
-            transformed_source_digest=_digest_text(transformed_source),
-            lineno=lineno,
-            end_lineno=end_lineno,
-            original_code=original_code,
-            transformed_code=transformed_code,
-            target_variable=target_variable,
-            hazards=hazards,
-            policy_status=policy_status,
-            policy_reason=policy_reason,
-            verification_mode=verification_mode,
-            notes=notes,
-            _seal=_EVIDENCE_SEAL,
-        )
-
-    def _with_transformed_source(self, transformed_source: str) -> VerificationEvidence:
-        """Return the same evidence bound to the final whole-file output."""
-        return VerificationEvidence(
+    def _expected_fingerprint(self) -> str:
+        return _evidence_fingerprint(
             rule_id=self.rule_id,
             original_source_digest=self.original_source_digest,
-            transformed_source_digest=_digest_text(transformed_source),
+            transformed_source_digest=self.transformed_source_digest,
             lineno=self.lineno,
             end_lineno=self.end_lineno,
             original_code=self.original_code,
@@ -158,11 +255,33 @@ class VerificationEvidence:
             policy_reason=self.policy_reason,
             verification_mode=self.verification_mode,
             notes=self.notes,
-            _seal=_EVIDENCE_SEAL,
+            finalized=self._finalized,
         )
+
+    def _integrity_ok(self) -> bool:
+        """Return True only when this evidence still matches its fingerprint."""
+        if self._seal is not _EVIDENCE_ISSUER_TOKEN:
+            return False
+        if not self._fingerprint:
+            return False
+        return hmac.compare_digest(self._fingerprint, self._expected_fingerprint())
+
+    @property
+    def is_finalized(self) -> bool:
+        """Return True only for intact evidence finalized against full source.
+
+        Provisional evidence issued by ``verify_candidate`` is bound to the
+        verified snippet and must be finalized against the complete transformed
+        source before it can authorize application.  The finalized bit is part
+        of the HMAC fingerprint, so flipping or reconstructing it without the
+        verifier capability invalidates the evidence.
+        """
+        return self._finalized is True and self._integrity_ok()
 
     def matches_proposal(self, proposal: OptimizationProposal) -> bool:
         """Return True when this evidence describes exactly this proposal."""
+        if not self._integrity_ok():
+            return False
         return (
             self.rule_id is proposal.rule_id
             and self.lineno == proposal.lineno
@@ -179,11 +298,16 @@ class VerificationEvidence:
     ) -> bool:
         """Validate evidence at an application boundary.
 
-        Both complete source texts are required.  A caller cannot authorize
-        application by mutating proposal booleans or reusing evidence from a
-        different source.
+        Both complete source texts are required, and the evidence must have
+        been finalized against the complete transformed source.  Provisional
+        snippet evidence issued by ``verify_candidate`` is never sufficient.
+        A caller cannot authorize application by mutating proposal booleans,
+        reusing evidence from a different source, or altering evidence fields
+        after issuance.
         """
-        if self._seal is not _EVIDENCE_SEAL:
+        if not self._integrity_ok():
+            return False
+        if not self._finalized:
             return False
         if proposal.evidence is not self:
             return False
@@ -259,6 +383,7 @@ class OptimizationProposal:
         """
         return (
             self.evidence is not None
+            and self.evidence.is_finalized
             and self.evidence.matches_proposal(self)
             and self.evidence.policy_status is PolicyStatus.ALLOWED
             and not self.evidence.hazards
