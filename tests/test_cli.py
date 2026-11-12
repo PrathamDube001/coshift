@@ -285,10 +285,10 @@ class TestCLIRules:
             "identity_compare",
         ]:
             assert value in stdout
-        assert stdout.count("Maturity: quarantined") == 3
-        assert stdout.count("Maturity: stable") == 4
-        assert stdout.count("Default: enabled") == 4
-        assert stdout.count("Default: disabled") == 3
+        assert stdout.count("Maturity: quarantined") == 2
+        assert stdout.count("Maturity: stable") == 5
+        assert stdout.count("Default: enabled") == 5
+        assert stdout.count("Default: disabled") == 2
         assert "SCOPE_LEAK" in stdout
         assert "EAGER_EVALUATION_HAZARD" in stdout
         assert "UNHASHABLE_ELEMENT" in stdout
@@ -393,7 +393,9 @@ class TestCLIEndToEnd:
         source = (
             LOOP_SOURCE
             + "\nif key in d:\n    val = d[key]\nelse:\n    val = 0\n"
-            + "if z in [1, 2, 3]:\n    pass"
+            + "if z in [1, 2, 3]:\n    pass\n"
+            + "found = False\nfor y in [1, 2, 3]:\n"
+            + "    if y > 0:\n        found = True\n        break\n"
         )
         file_path = tmp_path / "all_rules.py"
         file_path.write_text(source)
@@ -403,8 +405,8 @@ class TestCLIEndToEnd:
         )
         assert exit_code == 0
         data = json.loads(stdout)
-        assert data["summary"]["safe_verified_count"] == 1
-        assert len(data["proposals"]) == 3
+        assert data["summary"]["safe_verified_count"] == 2
+        assert len(data["proposals"]) == 4
         by_rule = {p["rule_id"]: p for p in data["proposals"]}
         assert by_rule["loop_to_comprehension"]["policy_status"] == "allowed"
         assert by_rule["loop_to_comprehension"]["applicable"] is True
@@ -414,6 +416,9 @@ class TestCLIEndToEnd:
         )
         assert by_rule["list_to_set_in"]["policy_status"] == "allowed"
         assert by_rule["list_to_set_in"]["verified"] is False
+        assert by_rule["any_all_loop"]["policy_status"] == "allowed"
+        assert by_rule["any_all_loop"]["verified"] is True
+        assert by_rule["any_all_loop"]["applicable"] is True
 
 
 class TestCLIDirectoryScanning:

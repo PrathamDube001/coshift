@@ -47,6 +47,7 @@ _QUALIFIED_RULES = frozenset(
         RuleID.LIST_TO_SET_IN,
         RuleID.SET_COMP,
         RuleID.DICT_COMP,
+        RuleID.ANY_ALL_LOOP,
     }
 )
 _QUARANTINED_RULES = tuple(

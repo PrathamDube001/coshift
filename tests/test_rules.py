@@ -32,6 +32,7 @@ class TestRuleRegistry:
             RuleID.LIST_TO_SET_IN,
             RuleID.SET_COMP,
             RuleID.DICT_COMP,
+            RuleID.ANY_ALL_LOOP,
         }
         stable = [
             spec for spec in RULE_SPECS.values()

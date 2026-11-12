@@ -1,8 +1,8 @@
 """Tests for the central deny-by-default policy gate.
 
-``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, and ``DICT_COMP`` are
-production-qualified and enabled by default; the other three registered rules
-remain quarantined. These tests prove
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, ``DICT_COMP``, and
+``ANY_ALL_LOOP`` are production-qualified and enabled by default; the other two
+registered rules remain quarantined. These tests prove
 that mutable proposal fields cannot authorize application and that direct
 library entry points cannot bypass the gate.
 """
@@ -77,6 +77,7 @@ class TestRulePolicy:
             RuleID.LIST_TO_SET_IN,
             RuleID.SET_COMP,
             RuleID.DICT_COMP,
+            RuleID.ANY_ALL_LOOP,
         }
         policy = RulePolicy.default()
         for rule_id in RuleID:
@@ -95,6 +96,7 @@ class TestRulePolicy:
             RuleID.LIST_TO_SET_IN,
             RuleID.SET_COMP,
             RuleID.DICT_COMP,
+            RuleID.ANY_ALL_LOOP,
         }
         for rule_id in RuleID:
             spec = RULE_SPECS[rule_id]
@@ -104,6 +106,12 @@ class TestRulePolicy:
             else:
                 assert spec.maturity is RuleMaturity.QUARANTINED
                 assert spec.default_enabled is False
+
+    def test_explicitly_requesting_a_stable_rule_is_allowed(self):
+        policy = RulePolicy.from_values([RuleID.ANY_ALL_LOOP.value])
+        decision = policy.evaluate_rule(RuleID.ANY_ALL_LOOP)
+        assert decision.allowed is True
+        assert decision.status is PolicyStatus.ALLOWED
 
     def test_explicitly_requesting_a_quarantined_rule_is_rejected(self):
         policy = RulePolicy(enabled_rules=frozenset({RuleID.DICT_GET}))

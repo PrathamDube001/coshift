@@ -184,6 +184,7 @@ class TestForgedTrustInputs:
             RuleID.LIST_TO_SET_IN,
             RuleID.SET_COMP,
             RuleID.DICT_COMP,
+            RuleID.ANY_ALL_LOOP,
         }
         assert len(RULE_SPECS) == len(RuleID)
         for rule_id in RuleID:

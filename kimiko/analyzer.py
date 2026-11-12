@@ -597,12 +597,19 @@ class CodeAnalyzer:
         is_any = not init_val
 
         # Statement 2: for var in iterable:
-        is_async = isinstance(stmt2, ast.AsyncFor)
-        if not (isinstance(stmt2, (ast.For, ast.AsyncFor)) and not stmt2.orelse):
+        # Async iteration cannot be represented by a synchronous generator
+        # expression, and no verified asynchronous transformation exists yet.
+        # Reject it at detection time instead of silently discarding is_async.
+        if isinstance(stmt2, ast.AsyncFor):
+            return None
+        is_async = False
+        if not (isinstance(stmt2, ast.For) and not stmt2.orelse):
             return None
         if not isinstance(stmt2.target, ast.Name):
             return None
         loop_var = stmt2.target.id
+        if loop_var == target_var:
+            return None
         iterable = stmt2.iter
 
         # Check loop body
@@ -625,7 +632,11 @@ class CodeAnalyzer:
                 return None
             if not isinstance(if_stmt.value, ast.Constant):
                 return None
-            if if_stmt.value.value != (not init_val):
+            # Exact Boolean identity, not equality: `0 == False` and
+            # `1 == True`, so a numeric assignment must not be accepted.
+            expected_value = not init_val
+            assigned_value = if_stmt.value.value
+            if not isinstance(assigned_value, bool) or assigned_value is not expected_value:
                 return None
             # Check for break - either as second statement or within the single statement
             has_break = False

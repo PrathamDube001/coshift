@@ -1,8 +1,8 @@
 """Tests for static verification and source-bound evidence.
 
-``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, and ``DICT_COMP`` are
-production-qualified and enabled by default; the other three rules remain
-quarantined.  Public
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, ``DICT_COMP``, and
+``ANY_ALL_LOOP`` are production-qualified and enabled by default; the other two
+rules remain quarantined.  Public
 verification still fails closed for quarantined rules, unsafe candidates, and
 missing or mismatched source.  Pure structural checks and the sealed evidence
 contract are tested directly to catch verifier regressions.
@@ -415,6 +415,7 @@ class TestStructuralChecks:
             ast.parse(textwrap.dedent(candidate.original_code)),
             ast.parse(rendered),
             candidate,
+            source_code=candidate.source_code,
         )
         assert verified is True
 
@@ -425,8 +426,11 @@ class TestStructuralChecks:
         )
         verified, notes = make_test_verifier()._verify_any_all_loop_structure(
             ast.parse(textwrap.dedent(candidate.original_code)),
-            ast.parse("found = any((True for x in other_items if x > 0))"),
+            ast.parse(
+                "found = False\nfound = any((True for x in other_items if x > 0))"
+            ),
             candidate,
+            source_code=candidate.source_code,
         )
         assert verified is False
         assert "iterable" in notes.lower()
@@ -438,11 +442,26 @@ class TestStructuralChecks:
         )
         verified, notes = make_test_verifier()._verify_any_all_loop_structure(
             ast.parse(textwrap.dedent(candidate.original_code)),
-            ast.parse("found = all((True for x in items if x > 0))"),
+            ast.parse("found = False\nfound = all((True for x in items if x > 0))"),
             candidate,
+            source_code=candidate.source_code,
         )
         assert verified is False
-        assert "accumulator" in notes.lower() or "function" in notes.lower()
+        assert "function" in notes.lower()
+
+    def test_any_all_missing_initialization_rejected(self):
+        candidate, _ = _render(
+            "found = False\nfor x in items:\n    if x > 0:\n        found = True\n        break",
+            RuleID.ANY_ALL_LOOP,
+        )
+        verified, notes = make_test_verifier()._verify_any_all_loop_structure(
+            ast.parse(textwrap.dedent(candidate.original_code)),
+            ast.parse("found = any((True for x in items if x > 0))"),
+            candidate,
+            source_code=candidate.source_code,
+        )
+        assert verified is False
+        assert "initialization" in notes.lower()
 
 
 class _AllowLoopToCompPolicy(RulePolicy):

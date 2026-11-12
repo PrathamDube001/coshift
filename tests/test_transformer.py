@@ -1,8 +1,9 @@
 """Tests for the conservative transformer boundary and source editing.
 
-``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, and ``DICT_COMP`` are
-production-qualified and enabled by default; the other three production rules
-remain quarantined and blocked under the production default policy.  Tests use a
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, ``DICT_COMP``, and
+``ANY_ALL_LOOP`` are production-qualified and enabled by default; the other two
+production rules remain quarantined and blocked under the production default
+policy.  Tests use a
 narrowly scoped
 test-only policy where necessary to exercise evidence attachment; private pure
 renderers and the exact source-edit utility are tested directly so
@@ -136,7 +137,7 @@ PRIVATE_RENDER_CASES = [
     (
         RuleID.ANY_ALL_LOOP,
         "found = False\nfor x in items:\n    if x > 0:\n        found = True\n        break",
-        "found = any((True for x in items if x > 0))",
+        "found = False\nfound = any((True for x in items if x > 0))",
     ),
     (
         RuleID.IDENTITY_COMPARE,

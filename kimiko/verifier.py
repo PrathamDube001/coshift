@@ -31,7 +31,7 @@ from kimiko.models import (
 )
 from kimiko.policy import RulePolicy
 from kimiko.rules import get_rule_spec
-from kimiko.safety import SafetyAnalyzer
+from kimiko.safety import SafetyAnalyzer, loop_variable_is_observable
 
 
 class _SourceEditLike(Protocol):
@@ -310,7 +310,11 @@ class EquivalenceVerifier:
 
         try:
             verified, notes = self._verify_structure(
-                fresh_candidate, orig_ast, trans_ast, transformed_code
+                fresh_candidate,
+                orig_ast,
+                trans_ast,
+                transformed_code,
+                source_code=source_code,
             )
         except Exception as exc:  # noqa: BLE001 - untrusted input fails closed
             return VerificationResult(False, f"Static verification failed closed: {exc}")
@@ -751,6 +755,7 @@ class EquivalenceVerifier:
         orig_ast: ast.AST,
         trans_ast: ast.AST,
         transformed_code: str,
+        source_code: str = "",
     ) -> tuple[bool, str]:
         del transformed_code
         if candidate.rule_id is RuleID.LOOP_TO_COMP:
@@ -764,7 +769,9 @@ class EquivalenceVerifier:
         if candidate.rule_id is RuleID.DICT_COMP:
             return self._verify_dict_comp_structure(orig_ast, trans_ast, candidate)
         if candidate.rule_id is RuleID.ANY_ALL_LOOP:
-            return self._verify_any_all_loop_structure(orig_ast, trans_ast, candidate)
+            return self._verify_any_all_loop_structure(
+                orig_ast, trans_ast, candidate, source_code=source_code
+            )
         if candidate.rule_id is RuleID.IDENTITY_COMPARE:
             return self._verify_identity_compare_structure(orig_ast, trans_ast, candidate)
         return False, f"Unknown rule: {candidate.rule_id!r}"
@@ -1099,44 +1106,131 @@ class EquivalenceVerifier:
         orig_ast: ast.AST,
         trans_ast: ast.AST,
         candidate: CandidatePattern,
+        source_code: str = "",
     ) -> tuple[bool, str]:
-        """Verify ANY_ALL_LOOP structural equivalence."""
-        del orig_ast
-        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 1):
-            return False, "Transformed code must be a single statement"
+        """Verify ANY_ALL_LOOP semantic preconditions and output shape.
 
-        assign = trans_ast.body[0]
-        if not isinstance(assign, ast.Assign):
-            return False, "Transformed code must be an assignment"
-        if not isinstance(assign.value, ast.Call):
+        The original loop is re-derived from ``orig_ast``; analyzer metadata is
+        not trusted for polarity, async mode, name resolution, or scope.
+        """
+        pair = self._locate_any_all_pair(orig_ast)
+        if pair is None:
+            return False, "Original any/all loop pair could not be located"
+        init_assign, loop = pair
+
+        if not (
+            isinstance(init_assign, ast.Assign)
+            and len(init_assign.targets) == 1
+            and isinstance(init_assign.targets[0], ast.Name)
+        ):
+            return False, "Accumulator initialization must assign a single name"
+        if init_assign.targets[0].id != candidate.target_variable:
+            return False, "Accumulator initialization target mismatch"
+        if not isinstance(init_assign.value, ast.Constant):
+            return False, "Accumulator must be initialized to an exact Boolean"
+        init_val = init_assign.value.value
+        if init_val is not True and init_val is not False:
+            return False, "Accumulator must be initialized to an exact Boolean"
+        is_any = init_val is False
+        expected_func = "any" if is_any else "all"
+
+        if isinstance(loop, ast.AsyncFor):
+            return False, "Async for loops are not supported by ANY_ALL_LOOP"
+        if not isinstance(loop, ast.For):
+            return False, "Original loop must be a synchronous for statement"
+        if loop.orelse:
+            return False, "Loop else clauses are not supported"
+        if not isinstance(loop.target, ast.Name):
+            return False, "Loop target must be a single name"
+        loop_var = loop.target.id
+        if loop_var == candidate.target_variable:
+            return False, "Accumulator and loop variable must differ"
+
+        if len(loop.body) != 1 or not isinstance(loop.body[0], ast.If):
+            return False, "Unsupported loop body"
+        if_stmt = loop.body[0]
+        if if_stmt.orelse:
+            return False, "Unsupported loop body: if must not have an else clause"
+        if len(if_stmt.body) != 2 or not isinstance(if_stmt.body[1], ast.Break):
+            return False, "Loop body must assign the accumulator and then break"
+        inner_assign = if_stmt.body[0]
+        if not (
+            isinstance(inner_assign, ast.Assign)
+            and len(inner_assign.targets) == 1
+            and isinstance(inner_assign.targets[0], ast.Name)
+            and inner_assign.targets[0].id == candidate.target_variable
+        ):
+            return False, "Loop body must assign the accumulator"
+        if not isinstance(inner_assign.value, ast.Constant):
+            return False, "Loop body must assign an exact Boolean"
+        expected_value = not init_val
+        if inner_assign.value.value is not expected_value:
+            return False, "Loop body must assign the exact opposite Boolean"
+
+        if source_code:
+            try:
+                full_tree = ast.parse(source_code)
+            except SyntaxError as exc:
+                return False, f"Original source could not be parsed: {exc}"
+            loop_abs_lineno = candidate.lineno + loop.lineno - 1
+            full_loop = self._find_loop_at_line(full_tree, loop_abs_lineno)
+            if full_loop is None:
+                return False, (
+                    "Original loop could not be relocated in the supplied source"
+                )
+            if expected_func in self._bound_names(full_tree):
+                return False, (
+                    f"Built-in '{expected_func}' is rebound in the original source"
+                )
+            if loop_variable_is_observable(full_tree, full_loop, loop_var):
+                return False, (
+                    f"Loop variable '{loop_var}' is observable outside the loop"
+                )
+            if self._calls_scope_inspection(full_tree):
+                return False, (
+                    "Scope-inspection calls make loop-variable isolation "
+                    "unverifiable"
+                )
+
+        if not (isinstance(trans_ast, ast.Module) and len(trans_ast.body) == 2):
+            return False, (
+                "Transformed code must preserve the accumulator initialization "
+                "as a separate statement"
+            )
+        transformed_init, result_assign = trans_ast.body
+        if not (
+            isinstance(transformed_init, ast.Assign)
+            and len(transformed_init.targets) == 1
+            and isinstance(transformed_init.targets[0], ast.Name)
+            and transformed_init.targets[0].id == candidate.target_variable
+        ):
+            return False, "Transformed code must first initialize the accumulator"
+        if not (
+            isinstance(transformed_init.value, ast.Constant)
+            and transformed_init.value.value is init_val
+        ):
+            return False, "Transformed initialization must preserve the Boolean value"
+
+        if not isinstance(result_assign, ast.Assign):
+            return False, "Transformed code must assign the accumulator result"
+        if not isinstance(result_assign.value, ast.Call):
             return False, "Transformed code must be a call"
-
-        call = assign.value
+        call = result_assign.value
         if not isinstance(call.func, ast.Name) or call.func.id not in ("any", "all"):
             return False, "Transformed value must be a call to any() or all()"
         if len(call.args) != 1 or call.keywords:
             return False, "any()/all() must have exactly one positional argument"
         if not isinstance(call.args[0], ast.GeneratorExp):
             return False, "any()/all() argument must be a generator expression"
-        if len(assign.targets) != 1 or not isinstance(assign.targets[0], ast.Name):
+        if len(result_assign.targets) != 1 or not isinstance(
+            result_assign.targets[0], ast.Name
+        ):
             return False, "Transformed assignment must have a single name target"
-        if assign.targets[0].id != candidate.target_variable:
+        if result_assign.targets[0].id != candidate.target_variable:
             return False, (
                 f"Target variable mismatch: expected {candidate.target_variable}, "
-                f"got {assign.targets[0].id}"
+                f"got {result_assign.targets[0].id}"
             )
-
-        metadata = candidate.metadata
-        loop_var = metadata.get("loop_var")
-        iterable_node = metadata.get("iterable_node")
-        cond_node = metadata.get("cond_node")
-        if not (
-            isinstance(loop_var, str)
-            and isinstance(iterable_node, ast.AST)
-            and isinstance(cond_node, ast.AST)
-        ):
-            return False, "Missing any/all loop metadata"
-        expected_func = "any" if metadata.get("is_any") else "all"
         if call.func.id != expected_func:
             return False, "any()/all() function does not match accumulator semantics"
 
@@ -1144,20 +1238,111 @@ class EquivalenceVerifier:
         if len(generator.generators) != 1:
             return False, "Generator expression must have exactly one generator"
         inner = generator.generators[0]
+        if inner.is_async != 0:
+            return False, "Generator expression must be synchronous"
         if not (isinstance(inner.target, ast.Name) and inner.target.id == loop_var):
             return False, "Generator loop variable mismatch"
-        if not self._nodes_equivalent(inner.iter, iterable_node):
+        if not self._nodes_equivalent(inner.iter, loop.iter):
             return False, "Generator iterable expression mismatch"
-        if len(inner.ifs) != 1:
-            return False, "Generator must contain the original condition"
-        if not (
-            isinstance(generator.elt, ast.Constant) and generator.elt.value is True
-        ):
-            return False, "Generator element must be True"
-        if not self._nodes_equivalent(inner.ifs[0], cond_node):
-            return False, "Generator condition mismatch"
+
+        if is_any:
+            if len(inner.ifs) != 1:
+                return False, "any() generator must filter on the original condition"
+            if not self._nodes_equivalent(inner.ifs[0], if_stmt.test):
+                return False, "Generator condition mismatch"
+            if not (
+                isinstance(generator.elt, ast.Constant)
+                and generator.elt.value is True
+            ):
+                return False, "any() generator element must be True"
+        else:
+            if inner.ifs:
+                return False, (
+                    "all() generator must not filter on the failure condition"
+                )
+            if not (
+                isinstance(generator.elt, ast.UnaryOp)
+                and isinstance(generator.elt.op, ast.Not)
+            ):
+                return False, (
+                    "all() generator element must negate the original condition"
+                )
+            if not self._nodes_equivalent(generator.elt.operand, if_stmt.test):
+                return False, "Generator condition mismatch"
 
         return True, "ANY_ALL_LOOP structure verified"
+
+    @staticmethod
+    def _locate_any_all_pair(
+        orig_ast: ast.AST,
+    ) -> tuple[ast.Assign, ast.For | ast.AsyncFor] | None:
+        """Locate the adjacent accumulator initialization and loop."""
+        if isinstance(orig_ast, ast.Module):
+            body = orig_ast.body
+            if (
+                len(body) == 2
+                and isinstance(body[0], ast.Assign)
+                and isinstance(body[1], (ast.For, ast.AsyncFor))
+            ):
+                return body[0], body[1]
+        for node in ast.walk(orig_ast):
+            child_body = getattr(node, "body", None)
+            if not isinstance(child_body, list):
+                continue
+            for first, second in zip(child_body, child_body[1:]):
+                if isinstance(first, ast.Assign) and isinstance(
+                    second, (ast.For, ast.AsyncFor)
+                ):
+                    return first, second
+        return None
+
+    @staticmethod
+    def _find_loop_at_line(
+        tree: ast.AST, lineno: int
+    ) -> ast.For | ast.AsyncFor | None:
+        """Return the first loop statement starting on ``lineno``."""
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.For, ast.AsyncFor)) and node.lineno == lineno:
+                return node
+        return None
+
+    @staticmethod
+    def _bound_names(tree: ast.AST) -> set[str]:
+        """Return every name bound anywhere in the module."""
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.arg):
+                names.add(node.arg)
+            elif isinstance(node, ast.alias):
+                names.add(node.asname or node.name.split(".")[0])
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                names.add(node.name)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                names.update(node.names)
+            elif isinstance(node, ast.MatchAs) and node.name:
+                names.add(node.name)
+            elif isinstance(node, ast.MatchStar) and node.name:
+                names.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                names.add(node.rest)
+        return names
+
+    @staticmethod
+    def _calls_scope_inspection(tree: ast.AST) -> bool:
+        """Return True when the module inspects or evaluates local scopes."""
+        inspected = {"globals", "locals", "vars", "eval", "exec"}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in inspected
+            ):
+                return True
+        return False
 
     def _verify_identity_compare_structure(
         self,

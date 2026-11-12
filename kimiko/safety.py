@@ -32,6 +32,138 @@ _COMPREHENSION_NODES = (
     ast.GeneratorExp,
 )
 
+# Nodes that create a new name-binding scope.
+_BINDING_SCOPE_NODES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+)
+
+
+def _scope_local_bindings(scope: ast.AST) -> set[str]:
+    """Return names bound directly in ``scope``, excluding nested scopes."""
+    names: set[str] = set()
+    stack: list[ast.AST] = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.split(".")[0])
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchAs) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchStar) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+        stack.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def _scope_reads_name(scope: ast.AST, name: str) -> bool:
+    """Return True when ``scope`` reads ``name`` from an outer scope."""
+    stack: list[ast.AST] = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _BINDING_SCOPE_NODES):
+            continue
+        if (
+            isinstance(node, ast.Name)
+            and node.id == name
+            and isinstance(node.ctx, ast.Load)
+        ):
+            return True
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _scope_captures_name(scope: ast.AST, name: str) -> bool:
+    """Return True when ``scope`` or a nested scope captures ``name``."""
+    for node in ast.walk(scope):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return True
+    if name in _scope_local_bindings(scope):
+        # A local binding shadows any enclosing binding for this scope.
+        for child in ast.iter_child_nodes(scope):
+            if isinstance(child, _BINDING_SCOPE_NODES) and _scope_captures_name(
+                child, name
+            ):
+                return True
+        return False
+    if _scope_reads_name(scope, name):
+        return True
+    for child in ast.iter_child_nodes(scope):
+        if isinstance(child, _BINDING_SCOPE_NODES) and _scope_captures_name(
+            child, name
+        ):
+            return True
+    return False
+
+
+def _node_contains(scope: ast.AST, target: ast.AST) -> bool:
+    return any(node is target for node in ast.walk(scope))
+
+
+def _enclosing_scope(tree: ast.AST, target: ast.AST) -> ast.AST:
+    """Return the innermost scope node that contains ``target``."""
+    scope = tree
+    changed = True
+    while changed:
+        changed = False
+        for child in ast.iter_child_nodes(scope):
+            if isinstance(child, _BINDING_SCOPE_NODES) and _node_contains(
+                child, target
+            ):
+                scope = child
+                changed = True
+                break
+    return scope
+
+
+def loop_variable_is_observable(
+    tree: ast.AST, loop_node: ast.AST, name: str
+) -> bool:
+    """Return True when the original loop's binding of ``name`` is observable.
+
+    The loop leaks ``name`` into its enclosing scope while a comprehension
+    isolates it.  Observability is limited to that enclosing scope: direct
+    reads or writes outside the loop, or nested scopes that capture ``name``
+    as a free variable.  Unrelated scopes that merely reuse the name are
+    ignored.
+    """
+    scope = _enclosing_scope(tree, loop_node)
+    excluded = {id(node) for node in ast.walk(loop_node)}
+
+    def scan(node: ast.AST) -> bool:
+        for child in ast.iter_child_nodes(node):
+            if id(child) in excluded:
+                continue
+            if isinstance(child, _BINDING_SCOPE_NODES):
+                if _scope_captures_name(child, name):
+                    return True
+                continue
+            if isinstance(child, ast.Name) and child.id == name:
+                return True
+            if isinstance(child, (ast.Global, ast.Nonlocal)) and name in child.names:
+                return True
+            if scan(child):
+                return True
+        return False
+
+    return scan(scope)
+
 
 class SafetyAnalyzer:
     """Analyzes candidate patterns for safety hazards."""
@@ -921,7 +1053,152 @@ class SafetyAnalyzer:
                         lineno=candidate.lineno,
                     ))
 
+        # ASYNC_LOOP: no verified asynchronous transformation exists.
+        if metadata.get("is_async"):
+            hazards.append(SafetyHazard(
+                hazard_type="ASYNC_LOOP",
+                description=(
+                    "Async for loops cannot be rendered as a synchronous "
+                    "generator expression"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        source_code = getattr(candidate, "source_code", "")
+        if not source_code:
+            hazards.append(SafetyHazard(
+                hazard_type="SOURCE_UNAVAILABLE",
+                description=(
+                    "The exact original source is unavailable, so built-in "
+                    "name resolution and loop-variable observability cannot "
+                    "be established"
+                ),
+                lineno=candidate.lineno,
+            ))
+            return hazards
+
+        try:
+            tree = ast.parse(source_code)
+        except SyntaxError as exc:
+            hazards.append(SafetyHazard(
+                hazard_type="SAFETY_ANALYSIS_ERROR",
+                description=f"Original source could not be parsed: {exc}",
+                lineno=candidate.lineno,
+            ))
+            return hazards
+
+        func_name = "any" if metadata.get("is_any") else "all"
+
+        # NAME_RESOLUTION: the generated call must resolve to the built-in.
+        if func_name in self._bound_names(tree):
+            hazards.append(SafetyHazard(
+                hazard_type="NAME_RESOLUTION",
+                description=(
+                    f"'{func_name}' is bound in the original source; the "
+                    "generated call would not resolve to the built-in"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # ACCUMULATOR_COLLISION: the accumulator must not share the name of
+        # the generated built-in call.
+        if target_var == func_name:
+            hazards.append(SafetyHazard(
+                hazard_type="ACCUMULATOR_COLLISION",
+                description=(
+                    f"Accumulator '{target_var}' collides with the generated "
+                    f"'{func_name}' call"
+                ),
+                lineno=candidate.lineno,
+            ))
+
+        # CLOSURE_CAPTURE: the original loop binds the loop variable in the
+        # enclosing scope, while a comprehension isolates it.
+        for_node = metadata.get("for_node")
+        if isinstance(for_node, ast.For) and loop_var:
+            located = self._locate_loop_at_position(tree, for_node)
+            if located is None:
+                hazards.append(SafetyHazard(
+                    hazard_type="CLOSURE_CAPTURE",
+                    description=(
+                        "The original loop could not be relocated in the "
+                        "source, so loop-variable isolation is unverifiable"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+            elif loop_variable_is_observable(tree, located, loop_var):
+                hazards.append(SafetyHazard(
+                    hazard_type="CLOSURE_CAPTURE",
+                    description=(
+                        f"Loop variable '{loop_var}' is bound or read outside "
+                        "the loop; a comprehension would isolate it"
+                    ),
+                    lineno=candidate.lineno,
+                ))
+        if self._calls_scope_inspection(tree):
+            hazards.append(SafetyHazard(
+                hazard_type="CLOSURE_CAPTURE",
+                description=(
+                    "Scope-inspection calls (globals/locals/vars/eval/exec) "
+                    "make loop-variable isolation unverifiable"
+                ),
+                lineno=candidate.lineno,
+            ))
+
         return hazards
+
+    @staticmethod
+    def _bound_names(tree: ast.AST) -> set[str]:
+        """Return every name bound anywhere in the module."""
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.arg):
+                names.add(node.arg)
+            elif isinstance(node, ast.alias):
+                names.add(node.asname or node.name.split(".")[0])
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                names.add(node.name)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                names.update(node.names)
+            elif isinstance(node, ast.MatchAs) and node.name:
+                names.add(node.name)
+            elif isinstance(node, ast.MatchStar) and node.name:
+                names.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                names.add(node.rest)
+        return names
+
+    @staticmethod
+    def _locate_loop_at_position(tree: ast.AST, template: ast.AST) -> ast.AST | None:
+        """Find the loop node in ``tree`` at the template node's position."""
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.For, ast.AsyncFor)):
+                continue
+            if (
+                node.lineno == getattr(template, "lineno", None)
+                and node.col_offset == getattr(template, "col_offset", None)
+                and node.end_lineno == getattr(template, "end_lineno", None)
+                and node.end_col_offset == getattr(template, "end_col_offset", None)
+            ):
+                return node
+        return None
+
+    @staticmethod
+    def _calls_scope_inspection(tree: ast.AST) -> bool:
+        """Return True when the module inspects or evaluates local scopes."""
+        inspected = {"globals", "locals", "vars", "eval", "exec"}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in inspected
+            ):
+                return True
+        return False
 
     def _check_identity_compare_safety(self, candidate: CandidatePattern) -> list[SafetyHazard]:
         """Check safety of identity compare transformation.

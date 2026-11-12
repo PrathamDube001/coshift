@@ -1,8 +1,8 @@
 """Shared test helpers for the policy-era safety contract.
 
-``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, and ``DICT_COMP`` are
-production-qualified and enabled by default.  The other three production rules
-remain quarantined.
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, ``DICT_COMP``, and
+``ANY_ALL_LOOP`` are production-qualified and enabled by default.  The other two
+production rules remain quarantined.
 Most tests exercise public boundaries as blocked and use private pure
 renderers/editors only for focused implementation tests.  The LIST_TO_SET_IN
 qualification tests use both the production default policy and a test-only

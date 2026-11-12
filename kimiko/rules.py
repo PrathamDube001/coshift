@@ -157,15 +157,23 @@ _RULE_SPECS: tuple[RuleSpec, ...] = (
         rule_id=RuleID.ANY_ALL_LOOP,
         name="Boolean loop to any/all",
         description="Convert a boolean accumulator loop into an any() or all() call.",
-        maturity=RuleMaturity.QUARANTINED,
-        default_enabled=False,
+        maturity=RuleMaturity.STABLE,
+        default_enabled=True,
         required_verification=VerificationMode.STATIC,
         version="0.1.0",
         safety_requirements=(
             "SCOPE_LEAK",
             "SELF_REFERENCE",
             "SIDE_EFFECT_HAZARD",
-            "CONDITION_PRESERVATION",
+            # Condition preservation is enforced structurally: the original
+            # condition node is reused in the generated generator expression
+            # and independently re-checked by the verifier, so it is not a
+            # separately emitted hazard.
+            "ASYNC_LOOP",
+            "NAME_RESOLUTION",
+            "ACCUMULATOR_COLLISION",
+            "CLOSURE_CAPTURE",
+            "SOURCE_UNAVAILABLE",
         ),
     ),
     RuleSpec(

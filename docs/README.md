@@ -34,13 +34,14 @@ were written.
 
 ## LIST_TO_SET_IN Qualification Notes
 
-`LIST_TO_SET_IN`, `SET_COMP`, `LOOP_TO_COMP`, and `DICT_COMP` are
-production-qualified (`stable`) and enabled by default. `LIST_TO_SET_IN` remains
-restricted to the literal-only domain below; `SET_COMP` is restricted to the
-literal iterable, hashable constant element, and literal condition domain
+`LIST_TO_SET_IN`, `SET_COMP`, `LOOP_TO_COMP`, `DICT_COMP`, and `ANY_ALL_LOOP`
+are production-qualified (`stable`) and enabled by default. `LIST_TO_SET_IN`
+remains restricted to the literal-only domain below; `SET_COMP` is restricted to
+the literal iterable, hashable constant element, and literal condition domain
 enforced by its safety analysis; `LOOP_TO_COMP` is restricted to a literal
 iterable with a pure element expression; `DICT_COMP` is restricted to the
-literal-pair, dead-target domain documented below. The other three
+literal-pair, dead-target domain documented below; `ANY_ALL_LOOP` is restricted
+to the synchronous Boolean-accumulator domain documented below. The other two
 transformation rules remain quarantined and default-disabled.
 
 ### Accepted domain
@@ -109,11 +110,54 @@ behavior-equivalent for arbitrary loops, mappings, or surrounding scopes.
 The rule is restricted to its verified literal-only, dead-target domain. It is
 not universally safe for arbitrary Python objects or arbitrary loop bodies.
 
+## ANY_ALL_LOOP Qualification Notes
+
+`ANY_ALL_LOOP` is production-qualified (`stable`) and enabled by default only
+within the following statically verified domain. It is not universally
+behavior-equivalent for arbitrary loops, iterables, or surrounding scopes.
+
+### Accepted domain
+
+- Adjacent accumulator initialization and synchronous `for` loop.
+- The initialization must be exactly the Boolean literal `True` or `False`.
+- The loop body must be exactly one `if` statement, without `else`, containing
+  an assignment of the exact opposite Boolean literal to the accumulator and a
+  `break`.
+- The accumulator and loop variable must be distinct bare names.
+- `async for` loops, loop `else` clauses, numeric or non-literal accumulator
+  assignments, and nested or multi-statement loop bodies are rejected.
+- `any` and `all` must not be rebound anywhere in the module, and the
+  accumulator must not share the name of the generated built-in call.
+- The loop variable must not be observable outside the loop: no later read or
+  write, no free-variable capture by a nested function or lambda, and no
+  `global` or `nonlocal` binding.
+- Calls to `globals`, `locals`, `vars`, `eval`, or `exec` make loop-variable
+  isolation unverifiable and are rejected.
+- The exact original source must be available so built-in resolution and scope
+  observability can be established.
+
+### Known behavior and limitations
+
+- Accepted syntax is narrow. Only the single-`if` Boolean accumulator shape is
+  transformed; general `any`/`all` refactoring is not attempted.
+- Static verification only. The verifier re-derives the original loop pair and
+  independently checks polarity, the two-statement output shape, synchronous
+  generator construction, iterable and condition equivalence, built-in
+  resolution, and loop-variable observability.
+- Dynamic verification remains disabled. No sandbox, subprocess, or isolated
+  execution is used, and analyzed source is never executed.
+- Scope and observability checks are conservative and may reject otherwise safe
+  code. Unrelated uses of the loop variable name, same-block accumulator reuse,
+  and scope-inspecting calls are blocked rather than modeled.
+- The static guarantee does not prove arbitrary runtime equivalence; custom
+  iterator, comparison, or truthiness behavior outside the modeled restrictions
+  is not exhaustively proven.
+
 ## Status
 
-`LIST_TO_SET_IN`, `SET_COMP`, `LOOP_TO_COMP`, and `DICT_COMP` are
-production-qualified, stable, and enabled by default within their documented
-narrow domains. The other three transformation rules remain quarantined and
+`LIST_TO_SET_IN`, `SET_COMP`, `LOOP_TO_COMP`, `DICT_COMP`, and `ANY_ALL_LOOP`
+are production-qualified, stable, and enabled by default within their documented
+narrow domains. The other two transformation rules remain quarantined and
 default-disabled, dynamic verification is deferred, and no production isolation
 backend or approval manifest is shipped. Historical PASS
 verdicts in audit documents apply to the specific milestone and scope described

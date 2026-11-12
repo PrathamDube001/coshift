@@ -938,8 +938,30 @@ for x in items:
         candidates = analyzer.find_candidates()
         assert len(candidates) == 0
 
-    def test_all_loop_async(self):
-        """Test async for loop with all()."""
+    def test_no_match_numeric_body_assignment(self):
+        """A numeric body assignment must not be treated as an exact Boolean."""
+        source = """all_ok = True
+for x in items:
+    if x <= 0:
+        all_ok = 0
+        break"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
+    def test_no_match_accumulator_is_loop_variable(self):
+        """The accumulator and loop variable must be distinct names."""
+        source = """x = False
+for x in items:
+    if x > 10:
+        x = True
+        break"""
+        analyzer = CodeAnalyzer(source)
+        candidates = analyzer.find_candidates()
+        assert len(candidates) == 0
+
+    def test_async_loop_rejected(self):
+        """Async for loops are rejected: no verified async transform exists."""
         source = """async def f():
     all_ok = True
     async for x in items:
@@ -948,11 +970,7 @@ for x in items:
             break"""
         analyzer = CodeAnalyzer(source)
         candidates = analyzer.find_candidates()
-        assert len(candidates) == 1
-        c = candidates[0]
-        assert c.rule_id == RuleID.ANY_ALL_LOOP
-        assert c.metadata["is_async"] is True
-        assert c.metadata["is_any"] is False
+        assert candidates == []
 
 
 class TestAnalyzerIdentityCompare:

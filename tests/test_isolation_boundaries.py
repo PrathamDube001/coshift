@@ -376,6 +376,7 @@ def test_qualified_rules_are_promoted() -> None:
         RuleID.LIST_TO_SET_IN,
         RuleID.SET_COMP,
         RuleID.DICT_COMP,
+        RuleID.ANY_ALL_LOOP,
     }
     for rule_id in qualified:
         spec = next(
@@ -389,12 +390,13 @@ def test_qualified_rules_are_promoted() -> None:
         assert decision.status is PolicyStatus.ALLOWED
 
 
-def test_other_three_rules_remain_quarantined() -> None:
+def test_remaining_rules_remain_quarantined() -> None:
     qualified = {
         RuleID.LOOP_TO_COMP,
         RuleID.LIST_TO_SET_IN,
         RuleID.SET_COMP,
         RuleID.DICT_COMP,
+        RuleID.ANY_ALL_LOOP,
     }
     specs = iter_rule_specs()
     assert len(specs) == 7

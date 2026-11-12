@@ -679,31 +679,55 @@ class CodeTransformer:
         loop_var = metadata["loop_var"]
         iterable_node = metadata["iterable_node"]
         cond_node = metadata["cond_node"]
+        init_val = metadata.get("init_val")
         if not (
             isinstance(target_var, str)
             and isinstance(loop_var, str)
             and isinstance(iterable_node, ast.expr)
             and isinstance(cond_node, ast.expr)
+            and (init_val is True or init_val is False)
         ):
             raise ValueError("Invalid ANY_ALL_LOOP metadata")
-        func_name = "any" if metadata.get("is_any") else "all"
+        is_any = bool(metadata.get("is_any"))
+        func_name = "any" if is_any else "all"
+        if is_any:
+            # any() short-circuits on the first truthy condition, exactly like
+            # the original loop's `if cond: target = True; break`.
+            element: ast.expr = ast.Constant(value=True)
+            filters: list[ast.expr] = [cond_node]
+        else:
+            # all() must short-circuit on the first *failing* condition.  The
+            # original loop breaks when `cond` is true, so the generator
+            # element is `not cond`.  A filtered all(True for ...) would always
+            # be true and would evaluate the condition for every item.
+            element = ast.UnaryOp(op=ast.Not(), operand=cond_node)
+            filters = []
         generator = ast.comprehension(
             target=ast.Name(id=loop_var, ctx=ast.Store()),
             iter=iterable_node,
-            ifs=[cond_node],
+            ifs=filters,
             is_async=0,
         )
         call = ast.Call(
             func=ast.Name(id=func_name, ctx=ast.Load()),
-            args=[ast.GeneratorExp(elt=ast.Constant(value=True), generators=[generator])],
+            args=[ast.GeneratorExp(elt=element, generators=[generator])],
             keywords=[],
         )
-        assign = ast.Assign(
+        # Keep the accumulator initialization as a separate statement so that
+        # an exception during iteration leaves the same binding and value as
+        # the original loop.  Combining both into one assignment would leave
+        # the previous binding untouched when the iterable raises.
+        init_assign = ast.Assign(
+            targets=[ast.Name(id=target_var, ctx=ast.Store())],
+            value=ast.Constant(value=init_val),
+        )
+        result_assign = ast.Assign(
             targets=[ast.Name(id=target_var, ctx=ast.Store())],
             value=call,
         )
-        ast.fix_missing_locations(assign)
-        return ast.unparse(assign)
+        module = ast.Module(body=[init_assign, result_assign], type_ignores=[])
+        ast.fix_missing_locations(module)
+        return ast.unparse(module)
 
     def _render_identity_compare(self, candidate: CandidatePattern) -> str:
         metadata = candidate.metadata

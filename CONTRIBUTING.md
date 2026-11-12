@@ -81,9 +81,9 @@ not optional just because dynamic verification is currently deferred.
 ## Engineering Rules
 
 1. **Preserve conservative behavior.** Uncertainty must block a transformation,
-   not enable it. Only `LOOP_TO_COMP`, `LIST_TO_SET_IN`, `SET_COMP`, and
-   `DICT_COMP` are production-qualified and enabled by default; the other three
-   current rules remain quarantined and default-disabled.
+   not enable it. Only `LOOP_TO_COMP`, `LIST_TO_SET_IN`, `SET_COMP`,
+   `DICT_COMP`, and `ANY_ALL_LOOP` are production-qualified and enabled by
+   default; the other two current rules remain quarantined and default-disabled.
 2. **Never execute analyzed source.** Do not add `exec()`, `eval()`, dynamic
    imports, subprocess execution, or an isolation runner to the normal analysis
    path.

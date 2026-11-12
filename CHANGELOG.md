@@ -32,9 +32,10 @@ pre-release alpha project; the packaged version remains `0.1.0`.
 
 ### Security
 
-- `LOOP_TO_COMP`, `LIST_TO_SET_IN`, `SET_COMP`, and `DICT_COMP` are
-  production-qualified and enabled by default within their narrow domains; the
-  other three transformation rules remain quarantined and disabled by default.
+- `LOOP_TO_COMP`, `LIST_TO_SET_IN`, `SET_COMP`, `DICT_COMP`, and
+  `ANY_ALL_LOOP` are production-qualified and enabled by default within their
+  narrow domains; the other two transformation rules remain quarantined and
+  disabled by default.
 - Static evidence remains the only evidence mode that can authorize
   application.
 - Dynamic verification and isolated execution remain unavailable and are not
