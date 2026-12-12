@@ -28,7 +28,8 @@ system, does not claim complete security, and does not execute analyzed source.
   implemented. Bare `coshift` and `coshift interactive` share the same interactive
   handler.
 - The Apply path has a policy boundary, explicit approval, and a handle-relative
-  atomic writer with Windows and POSIX implementations.
+  atomic writer with Windows and POSIX implementations; Windows is the validated
+  platform for this release.
 - **LIST_TO_SET_IN, SET_COMP, LOOP_TO_COMP, DICT_COMP, and ANY_ALL_LOOP are stable and enabled by default within their documented narrow domains; the other two transformation rules remain quarantined and disabled by default.**
   Quarantined rules cannot currently be enabled through the public policy gate.
 - Verification is static-only. Analyzed source is never executed in the normal
@@ -53,12 +54,25 @@ replacement for a protected trusted root. The trusted root, every directory on
 the destination path, and the root's ancestors must not be writable or renamable
 by an attacker, and documented residual races in the security reports remain.
 
+## Platform Support
+
+**CoShift 0.1.0 is a Windows-first release.**
+
+The initial release is developed and validated primarily for Windows
+environments. Linux and macOS support are planned for future releases and should
+not be considered officially supported until their platform-specific behavior
+and compatibility have been independently tested.
+
+CoShift is designed with cross-platform support in mind, but platform
+compatibility is verified separately rather than assumed.
+
 ## Requirements
 
 - Python `3.10` or newer (see `pyproject.toml`).
 - No analyzed source is run during discovery, analysis, verification, Re-check,
   Diff, or Apply review.
-- Windows and POSIX writer paths exist; unsupported platforms fail closed.
+- Windows and POSIX writer paths exist; Windows is the validated platform for
+  this release, and unsupported platforms fail closed.
 
 ## Installation
 
@@ -78,7 +92,7 @@ git clone https://github.com/PrathamDube001/coshift.git
 cd coshift
 python -m venv .venv
 # Windows: .venv\Scripts\activate
-# POSIX:   source .venv/bin/activate
+# POSIX:   source .venv/bin/activate  (not validated for 0.1.0)
 python -m pip install --upgrade pip
 python -m pip install -e .
 coshift --help
