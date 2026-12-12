@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from kimiko import analyze_code
+from coshift import analyze_code
 from tests.helpers import make_test_policy
 
 QUARANTINED = ["--enable-rule", "dict_get_default"]
@@ -16,7 +16,7 @@ UNSAFE_SOURCE = "result = []\nfor x in items:\n    result.append(x)\nprint(x)"
 
 
 def run_cli(args: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-    cmd = [sys.executable, "-m", "kimiko"] + args
+    cmd = [sys.executable, "-m", "coshift"] + args
     result = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
     return result.returncode, result.stdout, result.stderr
 
@@ -320,7 +320,7 @@ class TestPublicAPI:
         assert len(result.blocked_proposals) == 2
 
     def test_imports(self):
-        from kimiko import (
+        from coshift import (
             RULE_SPECS,
             AnalysisResult,
             CandidatePattern,

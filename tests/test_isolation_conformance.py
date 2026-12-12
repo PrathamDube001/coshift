@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-import kimiko.isolation.conformance as conformance_module
-from kimiko.isolation.conformance import (
+import coshift.isolation.conformance as conformance_module
+from coshift.isolation.conformance import (
     STANDARD_SUITES,
     STANDARD_SUITES_BY_ID,
     STANDARD_TESTS_BY_ID,
@@ -25,18 +25,18 @@ from kimiko.isolation.conformance import (
     normalize_platform,
     platform_matches,
 )
-from kimiko.isolation.contracts import BackendKind
-from kimiko.isolation.errors import ContractValidationError
-from kimiko.isolation.evidence import (
+from coshift.isolation.contracts import BackendKind
+from coshift.isolation.errors import ContractValidationError
+from coshift.isolation.evidence import (
     ConformanceOutcome,
 )
-from kimiko.isolation.evidence import (
+from coshift.isolation.evidence import (
     TestResult as Result,
 )
-from kimiko.isolation.evidence import (
+from coshift.isolation.evidence import (
     TestResultEntry as ResultEntry,
 )
-from kimiko.isolation.evidence import (
+from coshift.isolation.evidence import (
     TestSuiteResult as SuiteResult,
 )
 

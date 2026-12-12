@@ -1,9 +1,9 @@
 # Documentation
 
 This directory contains the architecture, audit, review, and development
-records for Kimiko. Documents are preserved as historical evidence; paths and
-status statements inside older reports reflect the checkout at the time they
-were written.
+records for CoShift (formerly Kimiko). Documents are preserved as historical
+evidence; paths and status statements inside older reports reflect the checkout
+at the time they were written.
 
 ## Architecture
 

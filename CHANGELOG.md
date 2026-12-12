@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Kimiko are recorded here. Kimiko is currently a
+All notable changes to CoShift are recorded here. CoShift is currently a
 pre-release alpha project; the packaged version remains `0.1.0`.
 
 ## Unreleased
@@ -10,6 +10,12 @@ pre-release alpha project; the packaged version remains `0.1.0`.
 - Project-first interactive CLI: working-directory discovery, file/folder
   listing, selection, explicit confirmation, and read-only static analysis.
 - Post-analysis actions for Re-check, Diff review, Apply review, and Quit.
+- Developer-native commands: read-only `coshift tree`, analytical whole-project
+  `coshift scan`, read-only `coshift review FILE`, and optional-path
+  `coshift apply`. `coshift interactive` is an explicit alias for the existing
+  bare interactive workflow.
+- `coshift scan --list` compatibility mode preserves the previous discovery-only
+  listing output.
 - Apply review and explicit approval flow with a policy boundary before writes.
 - Handle-relative atomic writer support for Windows and POSIX, including
   regular-file, identity, containment, and reparse-point checks.
@@ -18,6 +24,19 @@ pre-release alpha project; the packaged version remains `0.1.0`.
   null backend, and a deny-by-default dynamic verification gate.
 - Repository documentation index, implementation-report archive, curated
   examples, MIT license, contribution guide, and automated-test baseline.
+
+### Changed
+
+- Renamed the project, distribution, Python import package, and terminal command
+  from Kimiko to CoShift. The packaged version remains `0.1.0`. Existing
+  `.kimiko/backups/` content is retained as the backup root, and both `.kimiko`
+  and `.coshift` directories are excluded from project discovery.
+- `coshift scan` now performs a whole-project analytical scan and classifies
+  files as reviewable, no eligible proposal, or incomplete/failed analysis.
+  The previous discovery-only output is available through `coshift scan --list`.
+- `coshift apply` accepts an optional path and defaults to the current project
+  root. Explicit-path behavior, exact change review, explicit approval,
+  revalidation, atomic writing, and `.kimiko/backups/` behavior are unchanged.
 
 ### Fixed
 
@@ -29,6 +48,10 @@ pre-release alpha project; the packaged version remains `0.1.0`.
   explicitly model 64-bit native types.
 - Windows destination checks reject non-regular destination files while
   preserving descriptor cleanup.
+- Single-file Apply and `--backup` now work when the project is addressed through
+  a Windows 8.3 short path. Trusted-root containment reconciles short-name and
+  canonical ancestor spellings while keeping destinations outside the root
+  rejected.
 
 ### Security
 
@@ -65,7 +88,7 @@ pre-release alpha project; the packaged version remains `0.1.0`.
 At the time of this repository cleanup, the maintained automated suite reports:
 
 ```text
-970 passed, 40 skipped
+1446 passed, 45 skipped
 ```
 
 The skipped tests are platform-specific POSIX, Windows-privilege, and native

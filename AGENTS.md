@@ -1,7 +1,7 @@
-# Kimiko Agent Guidelines
+# CoShift Agent Guidelines
 
 ## Mission
-Kimiko is a conservative Python code analysis and optimization tool. Its core principle is: **"Correctness first, optimization second. Never make code shorter at the cost of changing its intended behavior."**
+CoShift is a conservative Python code analysis and optimization tool. Its core principle is: **"Correctness first, optimization second. Never make code shorter at the cost of changing its intended behavior."**
 
 ## Five Core Pillars
 1. **Code Analysis** - Parse and understand Python source code via AST
@@ -14,7 +14,7 @@ Kimiko is a conservative Python code analysis and optimization tool. Its core pr
 Each pillar maps to a dedicated module. Cross-module imports must follow the dependency graph below. No circular dependencies.
 
 ```
-kimiko/
+coshift/
 ├── models.py      # Shared dataclasses, enums, result contracts (NO external deps)
 ├── rules.py       # Canonical rule registry and metadata validation
 ├── policy.py      # Deny-by-default policy gate
@@ -43,11 +43,11 @@ kimiko/
 - `transformer.py` imports `models.py` + `analyzer.py` + `safety.py` + `policy.py` + `verifier.py`
 - `preview.py` imports only `models.py`
 - `cli.py` imports the pipeline modules to orchestrate the CLI
-- `kimiko/isolation/*` imports only the Python standard library and other
-  `kimiko.isolation` modules. It must not import `models.py`, `rules.py`,
+- `coshift/isolation/*` imports only the Python standard library and other
+  `coshift.isolation` modules. It must not import `models.py`, `rules.py`,
   `policy.py`, `analyzer.py`, `safety.py`, `transformer.py`, `verifier.py`,
   `preview.py`, or `cli.py`.
-- Core modules must not import `kimiko.isolation`.
+- Core modules must not import `coshift.isolation`.
 - Core modules and the isolation package must not import `subprocess`, `ctypes`,
   or `multiprocessing`, and must not execute analyzed source.
 

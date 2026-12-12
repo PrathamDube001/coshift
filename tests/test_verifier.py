@@ -15,7 +15,7 @@ import textwrap
 
 import pytest
 
-from kimiko.models import (
+from coshift.models import (
     OptimizationProposal,
     PolicyStatus,
     RuleID,
@@ -23,8 +23,8 @@ from kimiko.models import (
     VerificationEvidence,
     VerificationMode,
 )
-from kimiko.policy import PolicyDecision, RulePolicy
-from kimiko.verifier import EquivalenceVerifier
+from coshift.policy import PolicyDecision, RulePolicy
+from coshift.verifier import EquivalenceVerifier
 from tests.helpers import (
     candidate_for,
     issue_test_evidence,

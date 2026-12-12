@@ -15,19 +15,19 @@ import ast
 
 import pytest
 
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.models import (
+from coshift.analyzer import CodeAnalyzer
+from coshift.models import (
     CandidatePattern,
     OptimizationProposal,
     PolicyStatus,
     RuleID,
     RuleMaturity,
 )
-from kimiko.policy import PolicyDecision, RulePolicy
-from kimiko.rules import get_rule_spec
-from kimiko.safety import SafetyAnalyzer
-from kimiko.transformer import CodeTransformer
-from kimiko.verifier import EquivalenceVerifier
+from coshift.policy import PolicyDecision, RulePolicy
+from coshift.rules import get_rule_spec
+from coshift.safety import SafetyAnalyzer
+from coshift.transformer import CodeTransformer
+from coshift.verifier import EquivalenceVerifier
 
 ANY_SOURCE = (
     "found = False\n"

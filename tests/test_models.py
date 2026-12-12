@@ -1,8 +1,8 @@
-"""Tests for kimiko.models module."""
+"""Tests for coshift.models module."""
 
 import pytest
 
-from kimiko.models import (
+from coshift.models import (
     AnalysisResult,
     CandidatePattern,
     OptimizationProposal,

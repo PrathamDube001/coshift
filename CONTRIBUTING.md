@@ -1,6 +1,6 @@
-# Contributing to Kimiko
+# Contributing to CoShift
 
-Kimiko is a conservative static-analysis project. Contributions must preserve
+CoShift is a conservative static-analysis project. Contributions must preserve
 its fail-closed behavior and its existing security boundaries.
 
 ## Development Setup
@@ -9,10 +9,10 @@ Python `3.10` or newer is required by `pyproject.toml`. The recommended workflow
 uses [uv](https://docs.astral.sh/uv/):
 
 ```bash
-git clone https://github.com/PrathamDube001/KIMIKO.git
-cd kimiko
+git clone https://github.com/PrathamDube001/coshift.git
+cd coshift
 uv sync --extra dev
-uv run kimiko --help
+uv run coshift --help
 ```
 
 A conventional virtual environment also works:
@@ -23,7 +23,7 @@ python -m venv .venv
 # POSIX:   source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
-kimiko --help
+coshift --help
 ```
 
 `requirements-dev.txt` is provided as a convenience for environments that install
@@ -35,8 +35,8 @@ Run the maintained test suite and static checks from the repository root:
 
 ```bash
 uv run pytest -q
-uv run ruff check kimiko tests
-uv run mypy kimiko
+uv run ruff check coshift tests
+uv run mypy coshift
 uv lock --check
 git diff --check
 ```
@@ -44,7 +44,7 @@ git diff --check
 The current Windows validation baseline is:
 
 ```text
-970 passed, 40 skipped
+1446 passed, 45 skipped
 ```
 
 Skips are expected for platform-specific POSIX, Windows symlink-privilege, and
@@ -67,7 +67,7 @@ not optional just because dynamic verification is currently deferred.
 
 ## Repository Layout
 
-- `kimiko/` - production source, including the deferred `kimiko/isolation/`
+- `coshift/` - production source, including the deferred `coshift/isolation/`
   subsystem.
 - `tests/` - maintained automated tests. `pytest` collects this directory.
 - `docs/architecture/` - architecture and threat-model documents.
@@ -88,7 +88,7 @@ not optional just because dynamic verification is currently deferred.
    imports, subprocess execution, or an isolation runner to the normal analysis
    path.
 3. **Respect import boundaries.** Core modules must not import
-   `kimiko.isolation`. The isolation package must not import core modules.
+   `coshift.isolation`. The isolation package must not import core modules.
    Neither area may use `subprocess`, `ctypes`, or `multiprocessing`.
 4. **Keep policy in depth.** The transformer, verifier, and CLI must continue to
    enforce policy; a direct library caller must not be able to bypass quarantine.

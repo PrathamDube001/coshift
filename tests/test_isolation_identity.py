@@ -8,9 +8,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from kimiko.isolation.contracts import BackendKind
-from kimiko.isolation.errors import ContractValidationError
-from kimiko.isolation.identity import (
+from coshift.isolation.contracts import BackendKind
+from coshift.isolation.errors import ContractValidationError
+from coshift.isolation.identity import (
     AttestationType,
     BackendAttestation,
     BackendIdentity,

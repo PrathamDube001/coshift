@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from kimiko.isolation.approval import (
+from coshift.isolation.approval import (
     APPROVAL_RECORD_VERSION,
     ApprovalPayload,
     VerifiedApprovalManifest,
@@ -18,20 +18,20 @@ from kimiko.isolation.approval import (
     _make_test_trust_root,
     load_approval_manifest,
 )
-from kimiko.isolation.contracts import (
+from coshift.isolation.contracts import (
     BackendCapabilities,
     BackendKind,
     SandboxConfig,
     TrustedBackend,
     TrustedBackendRegistry,
 )
-from kimiko.isolation.errors import ContractValidationError, IsolationUnavailableError
-from kimiko.isolation.gate import (
+from coshift.isolation.errors import ContractValidationError, IsolationUnavailableError
+from coshift.isolation.gate import (
     DynamicVerificationGate,
     DynamicVerificationRequest,
     GateStatus,
 )
-from kimiko.isolation.null import NullIsolationBackend
+from coshift.isolation.null import NullIsolationBackend
 
 _NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _IMAGE = hashlib.sha256(b"image").hexdigest()
@@ -305,7 +305,7 @@ def test_probe_returning_invalid_capabilities_fails_closed(gate_fixture: _GateFi
 
 def test_expired_approval_is_denied(gate_fixture: _GateFixture) -> None:
     """Expired approval is denied at evaluation time (using monkeypatched clock)."""
-    import kimiko.isolation.approval as approval_module
+    import coshift.isolation.approval as approval_module
     # Create a valid approval that expires in the future (2027)
     payload = _payload(
         issued_at=datetime(2025, 1, 1, tzinfo=timezone.utc),

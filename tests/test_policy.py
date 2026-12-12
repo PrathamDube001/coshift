@@ -13,8 +13,8 @@ import ast
 
 import pytest
 
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.models import (
+from coshift.analyzer import CodeAnalyzer
+from coshift.models import (
     CandidatePattern,
     OptimizationProposal,
     PolicyStatus,
@@ -24,10 +24,10 @@ from kimiko.models import (
     VerificationEvidence,
     VerificationMode,
 )
-from kimiko.policy import PolicyViolation, RulePolicy
-from kimiko.rules import RULE_SPECS
-from kimiko.transformer import CodeTransformer
-from kimiko.verifier import EquivalenceVerifier
+from coshift.policy import PolicyViolation, RulePolicy
+from coshift.rules import RULE_SPECS
+from coshift.transformer import CodeTransformer
+from coshift.verifier import EquivalenceVerifier
 from tests.helpers import issue_test_evidence, make_test_policy
 
 SAFE_LOOP = "result = []\nfor x in items:\n    result.append(x * 2)"

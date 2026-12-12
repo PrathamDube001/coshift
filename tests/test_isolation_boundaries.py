@@ -10,23 +10,29 @@ import argparse
 import ast
 from pathlib import Path
 
-import kimiko
-from kimiko.cli import build_parser
-from kimiko.models import (
+import coshift
+from coshift.cli import build_parser
+from coshift.models import (
     OptimizationProposal,
     PolicyStatus,
     RuleID,
     RuleMaturity,
     VerificationMode,
 )
-from kimiko.policy import RulePolicy
-from kimiko.rules import iter_rule_specs
-from kimiko.transformer import CodeTransformer
+from coshift.policy import RulePolicy
+from coshift.rules import iter_rule_specs
+from coshift.transformer import CodeTransformer
 from tests.helpers import issue_test_evidence
 
-_ISOLATION_ROOT = Path(kimiko.__file__).parent / "isolation"
-_CORE_FILES = sorted(Path(kimiko.__file__).parent.glob("*.py"))
+_PACKAGE_NAME = coshift.__name__
+_PACKAGE_PREFIX = f"{_PACKAGE_NAME}."
+_ISOLATION_PACKAGE = f"{_PACKAGE_NAME}.isolation"
+_ISOLATION_ROOT = Path(coshift.__file__).parent / "isolation"
+_CORE_FILES = sorted(Path(coshift.__file__).parent.glob("*.py"))
 _ISOLATION_FILES = sorted(_ISOLATION_ROOT.rglob("*.py"))
+assert _PACKAGE_PREFIX, "imported package name must not be empty"
+assert _CORE_FILES, "core package files were not found"
+assert _ISOLATION_FILES, "isolation package files were not found"
 _EXECUTION_MODULES = frozenset({"subprocess", "ctypes", "multiprocessing"})
 _DYNAMIC_LOADER_MODULES = frozenset({"importlib", "runpy"})
 _FORBIDDEN_CALL_NAMES = frozenset({"exec", "eval", "__import__"})
@@ -225,7 +231,9 @@ def test_core_modules_do_not_import_isolation_or_execution_modules() -> None:
         for module, level in _imports(_parse(path)):
             if level:
                 continue
-            if module == "kimiko.isolation" or module.startswith("kimiko.isolation."):
+            if module == _ISOLATION_PACKAGE or module.startswith(
+                f"{_ISOLATION_PACKAGE}."
+            ):
                 violations.append(f"{path.name}: imports {module}")
             root_module = module.split(".", 1)[0]
             if root_module in _EXECUTION_MODULES:
@@ -233,15 +241,15 @@ def test_core_modules_do_not_import_isolation_or_execution_modules() -> None:
     assert violations == []
 
 
-def test_isolation_package_does_not_import_other_kimiko_subsystems() -> None:
+def test_isolation_package_does_not_import_other_package_subsystems() -> None:
     violations: list[str] = []
     for path in _ISOLATION_FILES:
         for module, level in _imports(_parse(path)):
             if level:
                 continue
-            if module.startswith("kimiko.") and not (
-                module == "kimiko.isolation"
-                or module.startswith("kimiko.isolation.")
+            if module.startswith(_PACKAGE_PREFIX) and not (
+                module == _ISOLATION_PACKAGE
+                or module.startswith(f"{_ISOLATION_PACKAGE}.")
             ):
                 violations.append(f"{path.name}: imports {module}")
             root_module = module.split(".", 1)[0]
@@ -346,7 +354,16 @@ def test_cli_has_no_dynamic_command_or_flag() -> None:
     ]
     assert len(subparser_actions) == 1
     choices = subparser_actions[0].choices
-    assert set(choices) == {"scan", "check", "diff", "apply", "rules"}
+    assert set(choices) == {
+        "tree",
+        "scan",
+        "review",
+        "interactive",
+        "check",
+        "diff",
+        "apply",
+        "rules",
+    }
 
     for parser_action in parser._actions:
         for option in parser_action.option_strings:
@@ -359,12 +376,12 @@ def test_cli_has_no_dynamic_command_or_flag() -> None:
 
 
 def test_normal_cli_dependency_does_not_reference_isolation() -> None:
-    cli_path = Path(kimiko.__file__).parent / "cli.py"
+    cli_path = Path(coshift.__file__).parent / "cli.py"
     tree = _parse(cli_path)
     for module, level in _imports(tree):
         if not level:
-            assert module != "kimiko.isolation"
-            assert not module.startswith("kimiko.isolation.")
+            assert module != _ISOLATION_PACKAGE
+            assert not module.startswith(f"{_ISOLATION_PACKAGE}.")
     source = cli_path.read_text(encoding="utf-8")
     assert "DynamicVerificationGate" not in source
     assert "NullIsolationBackend" not in source

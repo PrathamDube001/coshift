@@ -13,14 +13,14 @@ produce an applicable transformation through the public gate.
 Try an example from the repository root:
 
 ```bash
-kimiko check examples/basic_project/main.py
-kimiko diff examples/basic_project/main.py
+coshift check examples/basic_project/main.py
+coshift diff examples/basic_project/main.py
 ```
 
 `diff` and `check` are read-only. `apply --dry-run` also only reviews:
 
 ```bash
-kimiko apply examples/basic_project/main.py --dry-run
+coshift apply examples/basic_project/main.py --dry-run
 ```
 
 Do not expect an actual rewrite from a quarantined rule.

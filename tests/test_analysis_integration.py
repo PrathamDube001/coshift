@@ -8,14 +8,14 @@ from unittest.mock import patch
 
 import pytest
 
-from kimiko.cli import (
+from coshift.cli import (
     _analyze_confirmed_selection,
     _revalidate_and_read,
 )
-from kimiko.confirmation import ConfirmationResult, ConfirmationStatus
-from kimiko.listing import ListedFile
-from kimiko.models import PolicyStatus
-from kimiko.policy import RulePolicy
+from coshift.confirmation import ConfirmationResult, ConfirmationStatus
+from coshift.listing import ListedFile
+from coshift.models import PolicyStatus
+from coshift.policy import RulePolicy
 
 
 def _make_listed_file(identifier: int, relative_path: str, root: Path) -> ListedFile:
@@ -572,7 +572,7 @@ class TestAnalyzeConfirmedSelection:
 
         # Patch at the transformer level where the analysis happens
         with patch(
-            "kimiko.transformer.CodeTransformer.transform_source",
+            "coshift.transformer.CodeTransformer.transform_source",
             side_effect=KeyboardInterrupt,
         ):
             with pytest.raises(KeyboardInterrupt):
@@ -589,7 +589,7 @@ class TestAnalyzeConfirmedSelection:
         policy = RulePolicy.default()
 
         # Simulate an unexpected EOF-like error during read
-        with patch("kimiko.cli.read_text_file", side_effect=EOFError("EOF")):
+        with patch("coshift.cli.read_text_file", side_effect=EOFError("EOF")):
             run_result = _analyze_confirmed_selection(confirmation, policy, root)
 
             assert run_result.successfully_analyzed == 0
@@ -721,7 +721,7 @@ class TestSharedHelperUsage:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Revalidation uses discovery.is_unsafe_stat for symlink/junction checks."""
-        from kimiko.discovery import is_unsafe_stat as shared_is_unsafe_stat
+        from coshift.discovery import is_unsafe_stat as shared_is_unsafe_stat
 
         # Track calls to the shared helper
         call_count = {"count": 0}
@@ -731,7 +731,7 @@ class TestSharedHelperUsage:
             call_count["count"] += 1
             return original(stat_result)
 
-        monkeypatch.setattr("kimiko.cli.is_unsafe_stat", tracking_is_unsafe_stat)
+        monkeypatch.setattr("coshift.cli.is_unsafe_stat", tracking_is_unsafe_stat)
 
         root = tmp_path / "project"
         root.mkdir()
@@ -751,7 +751,7 @@ class TestSharedHelperUsage:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Revalidation uses discovery.is_within for containment checks."""
-        from kimiko.discovery import is_within as shared_is_within
+        from coshift.discovery import is_within as shared_is_within
 
         call_count = {"count": 0}
         original = shared_is_within
@@ -760,7 +760,7 @@ class TestSharedHelperUsage:
             call_count["count"] += 1
             return original(root, candidate)
 
-        monkeypatch.setattr("kimiko.cli.is_within", tracking_is_within)
+        monkeypatch.setattr("coshift.cli.is_within", tracking_is_within)
 
         root = tmp_path / "project"
         root.mkdir()
@@ -808,7 +808,7 @@ class TestSerializedOrdering:
         # Check JSON serialization preserves order
         import json
 
-        from kimiko.cli import _build_json_analysis_report
+        from coshift.cli import _build_json_analysis_report
         json_report = _build_json_analysis_report(
             run_result,
             confirmation.project_name,
@@ -833,7 +833,7 @@ class TestJSONIntegrationCLI:
         files: dict[str, str],
         cwd: Path | None = None,
     ) -> tuple[int, dict]:
-        """Run kimiko CLI with JSON output and parse the result."""
+        """Run coshift CLI with JSON output and parse the result."""
         import subprocess
         import sys
 
@@ -843,7 +843,7 @@ class TestJSONIntegrationCLI:
             (root / name).write_text(content, encoding="utf-8")
 
         result = subprocess.run(
-            [sys.executable, "-m", "kimiko", "--json"],
+            [sys.executable, "-m", "coshift", "--json"],
             input=input_text,
             capture_output=True,
             text=True,
@@ -917,7 +917,7 @@ class TestJSONIntegrationCLI:
             pytest.skip("symlink creation not permitted")
 
         result = subprocess.run(
-            [sys.executable, "-m", "kimiko", "--json"],
+            [sys.executable, "-m", "coshift", "--json"],
             input="1\ny\n",
             capture_output=True,
             text=True,
@@ -1006,7 +1006,7 @@ class TestJSONIntegrationCLI:
             import subprocess
             import sys
             result = subprocess.run(
-                [sys.executable, "-m", "kimiko", "--json"],
+                [sys.executable, "-m", "coshift", "--json"],
                 input="1,2\ny\n",
                 capture_output=True,
                 text=True,

@@ -14,24 +14,24 @@ from pathlib import Path
 
 import pytest
 
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.models import (
+from coshift.analyzer import CodeAnalyzer
+from coshift.models import (
     OptimizationProposal,
     PolicyStatus,
     RuleID,
     VerificationEvidence,
     VerificationMode,
 )
-from kimiko.policy import PolicyViolation
-from kimiko.rules import RULE_SPECS
-from kimiko.safety import SafetyAnalyzer
-from kimiko.transformer import (
+from coshift.policy import PolicyViolation
+from coshift.rules import RULE_SPECS
+from coshift.safety import SafetyAnalyzer
+from coshift.transformer import (
     OverlappingSourceEditsError,
     _apply_source_edits,
     _has_comment_in_range,
     _SourceEdit,
 )
-from kimiko.verifier import EquivalenceVerifier
+from coshift.verifier import EquivalenceVerifier
 from tests.helpers import (
     candidate_for,
     issue_test_evidence,
@@ -59,7 +59,7 @@ def _proposal_for(source: str, rule_id: RuleID) -> OptimizationProposal:
 
 def _run_cli(args: list[str]) -> tuple[int, str, str]:
     result = subprocess.run(
-        [sys.executable, "-m", "kimiko", *args],
+        [sys.executable, "-m", "coshift", *args],
         capture_output=True,
         text=True,
         timeout=60,

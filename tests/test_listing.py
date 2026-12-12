@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from kimiko.discovery import (
+from coshift.discovery import (
     DiscoveryIssue,
     DiscoveryIssueKind,
     DiscoveryResult,
     discover_python_files,
 )
-from kimiko.listing import (
+from coshift.listing import (
     ProjectListing,
     build_listing,
     render_listing,

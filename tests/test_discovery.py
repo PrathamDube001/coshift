@@ -19,8 +19,8 @@ from typing import Any
 
 import pytest
 
-from kimiko.cli import cmd_apply
-from kimiko.discovery import (
+from coshift.cli import cmd_apply
+from coshift.discovery import (
     DEFAULT_EXCLUDED_DIRECTORY_NAMES,
     DiscoveryIssueKind,
     ExclusionPolicy,
@@ -282,9 +282,12 @@ class TestExclusions:
         )
         assert all(issue.kind == DiscoveryIssueKind.EXCLUDED for issue in result.excluded)
 
-    def test_kimiko_backups_are_not_discovered(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("backup_directory_name", [".kimiko", ".coshift"])
+    def test_backup_directories_are_not_discovered(
+        self, tmp_path: Path, backup_directory_name: str
+    ) -> None:
         root = tmp_path / "project"
-        backups = root / ".kimiko" / "backups" / "src"
+        backups = root / backup_directory_name / "backups" / "src"
         backups.mkdir(parents=True)
         (backups / "models.py.bak").write_text(
             "backup = True\n", encoding="utf-8"
@@ -297,7 +300,9 @@ class TestExclusions:
         result = discover_python_files(root)
 
         assert result.files == [source / "models.py"]
-        assert any(issue.path == root / ".kimiko" for issue in result.excluded)
+        assert any(
+            issue.path == root / backup_directory_name for issue in result.excluded
+        )
 
     def test_exclusion_matches_directory_names_not_path_substrings(self, tmp_path: Path) -> None:
         root = tmp_path / "project"
@@ -410,7 +415,7 @@ class TestFilesystemSafety:
             del path
             return _FakeScandir([entry])
 
-        monkeypatch.setattr("kimiko.discovery.os.scandir", fake_scandir)
+        monkeypatch.setattr("coshift.discovery.os.scandir", fake_scandir)
 
         result = discover_python_files(root)
 
@@ -461,7 +466,7 @@ class TestErrorReporting:
                 raise PermissionError(13, "permission denied", str(path))
             return real_scandir(path)
 
-        monkeypatch.setattr("kimiko.discovery.os.scandir", fake_scandir)
+        monkeypatch.setattr("coshift.discovery.os.scandir", fake_scandir)
 
         result = discover_python_files(root)
 
@@ -487,7 +492,7 @@ class TestErrorReporting:
                 raise OSError("simulated traversal failure")
             return real_scandir(path)
 
-        monkeypatch.setattr("kimiko.discovery.os.scandir", fake_scandir)
+        monkeypatch.setattr("coshift.discovery.os.scandir", fake_scandir)
 
         result = discover_python_files(root)
 
@@ -513,7 +518,7 @@ class TestErrorReporting:
             del path
             return _FakeScandir([entry])
 
-        monkeypatch.setattr("kimiko.discovery.os.scandir", fake_scandir)
+        monkeypatch.setattr("coshift.discovery.os.scandir", fake_scandir)
 
         result = discover_python_files(root)
 
@@ -578,7 +583,7 @@ class TestCLIIntegration:
 
         try:
             completed = subprocess.run(
-                [sys.executable, "-m", "kimiko", "check", str(project), "--json"],
+                [sys.executable, "-m", "coshift", "check", str(project), "--json"],
                 capture_output=True,
                 text=True,
                 cwd=str(Path(__file__).resolve().parents[1]),
@@ -619,7 +624,7 @@ class TestCLIIntegration:
         (excluded / "ignored.py").write_text("ignored = True\n", encoding="utf-8")
 
         completed = subprocess.run(
-            [sys.executable, "-m", "kimiko", "check", str(project), "--json"],
+            [sys.executable, "-m", "coshift", "check", str(project), "--json"],
             capture_output=True,
             text=True,
             cwd=str(Path(__file__).resolve().parents[1]),
@@ -655,7 +660,7 @@ class TestCLIIntegration:
 
         try:
             completed = subprocess.run(
-                [sys.executable, "-m", "kimiko", "apply", str(project)],
+                [sys.executable, "-m", "coshift", "apply", str(project)],
                 capture_output=True,
                 text=True,
                 cwd=str(Path(__file__).resolve().parents[1]),
@@ -692,7 +697,7 @@ class TestCLIIntegration:
                 raise PermissionError(13, "permission denied", str(path))
             return real_scandir(path)
 
-        monkeypatch.setattr("kimiko.discovery.os.scandir", fake_scandir)
+        monkeypatch.setattr("coshift.discovery.os.scandir", fake_scandir)
 
         result = cmd_apply(argparse.Namespace(path=str(project)))
 

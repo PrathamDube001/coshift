@@ -20,9 +20,9 @@ from unittest.mock import patch
 
 import pytest
 
-import kimiko.cli as cli
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.cli import (
+import coshift.cli as cli
+from coshift.analyzer import CodeAnalyzer
+from coshift.cli import (
     _ApplyReview,
     _ApplyReviewItem,
     _execute_apply_review,
@@ -31,9 +31,9 @@ from kimiko.cli import (
     _policy_application_errors,
     _prepare_apply_review,
 )
-from kimiko.discovery import DiscoveryResult, discover_python_path
-from kimiko.listing import ListedFile
-from kimiko.models import (
+from coshift.discovery import DiscoveryResult, discover_python_path
+from coshift.listing import ListedFile
+from coshift.models import (
     AnalysisResult,
     OptimizationProposal,
     PolicyStatus,
@@ -41,8 +41,8 @@ from kimiko.models import (
     VerificationEvidence,
     VerificationMode,
 )
-from kimiko.policy import PolicyDecision, RulePolicy
-from kimiko.writer import FileContent, read_text_file
+from coshift.policy import PolicyDecision, RulePolicy
+from coshift.writer import FileContent, read_text_file
 from tests.helpers import issue_test_evidence
 
 
@@ -101,7 +101,7 @@ def _make_proposal(
     target_variable: str = "x",
     evidence: VerificationEvidence | None = None,
 ) -> OptimizationProposal:
-    from kimiko.models import (
+    from coshift.models import (
         OptimizationProposal,
         PolicyStatus,
         VerificationMode,
@@ -146,7 +146,7 @@ def _make_analysis_result(
     transformed_source: str,
     proposals: list[OptimizationProposal],
 ) -> AnalysisResult:
-    from kimiko.models import AnalysisResult
+    from coshift.models import AnalysisResult
     return AnalysisResult(
         file_path=file_path,
         original_source=original_source,
@@ -217,17 +217,17 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
-            with patch("kimiko.cli._revalidate_and_read") as mock_revalidate:
+        with patch("coshift.cli.write_atomic_text", mock_write):
+            with patch("coshift.cli._revalidate_and_read") as mock_revalidate:
                 mock_revalidate.return_value = _make_file_content("x = 99\n")
                 with patch(
-                    "kimiko.transformer.CodeTransformer.transform_source"
+                    "coshift.transformer.CodeTransformer.transform_source"
                 ) as mock_transform_source:
                     mock_transform_source.return_value = _make_analysis_result(
                         "main.py", "x = 99\n", "x = 2\n",
                         [_make_proposal(RuleID.DICT_GET, "x = 99\n", "x = 2\n")]
                     )
-                    with patch("kimiko.cli._policy_application_errors",
+                    with patch("coshift.cli._policy_application_errors",
                                return_value=[]):
                         exit_code, errors = _execute_apply_review(
                             review,
@@ -260,17 +260,17 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
-            with patch("kimiko.cli._revalidate_and_read") as mock_revalidate:
+        with patch("coshift.cli.write_atomic_text", mock_write):
+            with patch("coshift.cli._revalidate_and_read") as mock_revalidate:
                 mock_revalidate.return_value = _make_file_content("x = 1\n")
                 with patch(
-                    "kimiko.transformer.CodeTransformer.transform_source"
+                    "coshift.transformer.CodeTransformer.transform_source"
                 ) as mock_transform_source:
                     mock_transform_source.return_value = _make_analysis_result(
                         "main.py", original, "x = 3\n",
                         [_make_proposal(RuleID.DICT_GET, "x = 1\n", "x = 3\n")]
                     )
-                    with patch("kimiko.cli._policy_application_errors",
+                    with patch("coshift.cli._policy_application_errors",
                                return_value=[]):
                         exit_code, errors = _execute_apply_review(
                             review,
@@ -303,17 +303,17 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
-            with patch("kimiko.cli._revalidate_and_read") as mock_revalidate:
+        with patch("coshift.cli.write_atomic_text", mock_write):
+            with patch("coshift.cli._revalidate_and_read") as mock_revalidate:
                 mock_revalidate.return_value = _make_file_content("x = 1\n")
                 with patch(
-                    "kimiko.transformer.CodeTransformer.transform_source"
+                    "coshift.transformer.CodeTransformer.transform_source"
                 ) as mock_transform_source:
                     mock_transform_source.return_value = _make_analysis_result(
                         "main.py", original, transformed,
                         [_make_proposal(RuleID.DICT_GET, "x = 1\n", "x = 2\n", lineno=5)]
                     )
-                    with patch("kimiko.cli._policy_application_errors",
+                    with patch("coshift.cli._policy_application_errors",
                                return_value=[]):
                         exit_code, errors = _execute_apply_review(
                             review,
@@ -346,11 +346,11 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
-            with patch("kimiko.cli._revalidate_and_read") as mock_revalidate:
+        with patch("coshift.cli.write_atomic_text", mock_write):
+            with patch("coshift.cli._revalidate_and_read") as mock_revalidate:
                 mock_revalidate.return_value = _make_file_content("x = 1\n")
                 with patch(
-                    "kimiko.transformer.CodeTransformer.transform_source"
+                    "coshift.transformer.CodeTransformer.transform_source"
                 ) as mock_transform_source:
                     mock_transform_source.return_value = _make_analysis_result(
                         "main.py", original, transformed,
@@ -360,7 +360,7 @@ class TestExecuteApplyReviewSecurity:
                                            "x = 2\n"),
                         ]
                     )
-                    with patch("kimiko.cli._policy_application_errors",
+                    with patch("coshift.cli._policy_application_errors",
                                return_value=[]):
                         exit_code, errors = _execute_apply_review(
                             review,
@@ -404,17 +404,17 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
-            with patch("kimiko.cli._revalidate_and_read") as mock_revalidate:
+        with patch("coshift.cli.write_atomic_text", mock_write):
+            with patch("coshift.cli._revalidate_and_read") as mock_revalidate:
                 mock_revalidate.return_value = _make_file_content("x = 1\n")
                 with patch(
-                    "kimiko.transformer.CodeTransformer.transform_source"
+                    "coshift.transformer.CodeTransformer.transform_source"
                 ) as mock_transform_source:
                     mock_transform_source.return_value = _make_analysis_result(
                         "main.py", original, transformed,
                         [_make_proposal(RuleID.DICT_GET, "x = 1\n", "x = 2\n")]
                     )
-                    with patch("kimiko.cli._policy_application_errors",
+                    with patch("coshift.cli._policy_application_errors",
                                return_value=[]):
                         exit_code, errors = _execute_apply_review(
                             review,
@@ -435,7 +435,7 @@ class TestExecuteApplyReviewSecurity:
         original = "x = 1\n"
         transformed = "x = 2\n"
 
-        from kimiko.models import OptimizationProposal, RuleID
+        from coshift.models import OptimizationProposal, RuleID
         proposal = OptimizationProposal(
             rule_id=RuleID.DICT_GET,
             description="Test optimization",
@@ -461,11 +461,11 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
-            with patch("kimiko.cli._revalidate_and_read") as mock_revalidate:
+        with patch("coshift.cli.write_atomic_text", mock_write):
+            with patch("coshift.cli._revalidate_and_read") as mock_revalidate:
                 mock_revalidate.return_value = _make_file_content("x = 1\n")
                 with patch(
-                    "kimiko.transformer.CodeTransformer.transform_source"
+                    "coshift.transformer.CodeTransformer.transform_source"
                 ) as mock_transform_source:
                     mock_transform_source.return_value = _make_analysis_result(
                         "main.py", original, transformed,
@@ -486,7 +486,7 @@ class TestExecuteApplyReviewSecurity:
                             evidence=None,
                         )]
                     )
-                    with patch("kimiko.cli._policy_application_errors",
+                    with patch("coshift.cli._policy_application_errors",
                                return_value=[]):
                         exit_code, errors = _execute_apply_review(
                             review,
@@ -546,17 +546,17 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
-            with patch("kimiko.cli._revalidate_and_read") as mock_revalidate:
+        with patch("coshift.cli.write_atomic_text", mock_write):
+            with patch("coshift.cli._revalidate_and_read") as mock_revalidate:
                 mock_revalidate.return_value = _make_file_content("x = 99\n")
                 with patch(
-                    "kimiko.transformer.CodeTransformer.transform_source"
+                    "coshift.transformer.CodeTransformer.transform_source"
                 ) as mock_transform_source:
                     mock_transform_source.return_value = _make_analysis_result(
                         "main.py", "x = 99\n", "x = 2\n",
                         [_make_proposal(RuleID.DICT_GET, "x = 99\n", "x = 2\n")]
                     )
-                    with patch("kimiko.cli._policy_application_errors",
+                    with patch("coshift.cli._policy_application_errors",
                                return_value=[]):
                         exit_code, errors = _execute_apply_review(
                             review,
@@ -581,7 +581,7 @@ class TestExecuteApplyReviewSecurity:
         def mock_write(path, text, metadata, *, trusted_root, expected_text):
             write_called["called"] = True
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
+        with patch("coshift.cli.write_atomic_text", mock_write):
             pass
 
         assert not write_called["called"]
@@ -604,12 +604,12 @@ class TestEvidenceValidation:
 
     @pytest.fixture(autouse=True)
     def _allow_dict_get(self):
-        from kimiko.policy import RulePolicy
+        from coshift.policy import RulePolicy
         original_evaluate_rule = RulePolicy.evaluate_rule
 
         def mock_evaluate_rule(self, rule_id):
             if rule_id == RuleID.DICT_GET:
-                from kimiko.policy import PolicyDecision, PolicyStatus
+                from coshift.policy import PolicyDecision, PolicyStatus
                 return PolicyDecision(
                     allowed=True,
                     status=PolicyStatus.ALLOWED,
@@ -659,7 +659,7 @@ class TestEvidenceValidation:
         target_variable: str = "x",
         evidence: VerificationEvidence | None = None,
     ) -> OptimizationProposal:
-        from kimiko.models import (
+        from coshift.models import (
             OptimizationProposal,
             PolicyStatus,
             VerificationMode,
@@ -704,7 +704,7 @@ class TestEvidenceValidation:
         transformed_source: str,
         proposals: list[OptimizationProposal],
     ) -> AnalysisResult:
-        from kimiko.models import AnalysisResult
+        from coshift.models import AnalysisResult
         return AnalysisResult(
             file_path=file_path,
             original_source=original_source,
@@ -860,7 +860,7 @@ class TestInteractiveCancellation:
         import argparse
         import io
 
-        from kimiko import cli
+        from coshift import cli
 
         root = tmp_path / "project"
         root.mkdir()
@@ -887,7 +887,7 @@ class TestInteractiveCancellation:
             color=True,
         )
 
-        with patch("kimiko.cli.write_atomic_text", mock_write):
+        with patch("coshift.cli.write_atomic_text", mock_write):
             with patch("sys.stdin", io.StringIO("1\ny\nn\n")):
                 with patch("sys.stdout", io.StringIO()):
                     with patch("sys.stderr", io.StringIO()):

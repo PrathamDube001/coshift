@@ -16,17 +16,17 @@ from unittest.mock import patch
 
 import pytest
 
-from kimiko import analyze_code
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.models import OptimizationProposal, VerificationMode
-from kimiko.transformer import CodeTransformer
-from kimiko.verifier import EquivalenceVerifier
+from coshift import analyze_code
+from coshift.analyzer import CodeAnalyzer
+from coshift.models import OptimizationProposal, VerificationMode
+from coshift.transformer import CodeTransformer
+from coshift.verifier import EquivalenceVerifier
 from tests.helpers import make_test_policy, make_test_transformer
 
 
 def _run_cli(args: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
     result = subprocess.run(
-        [sys.executable, "-m", "kimiko", *args],
+        [sys.executable, "-m", "coshift", *args],
         capture_output=True,
         text=True,
         cwd=cwd,

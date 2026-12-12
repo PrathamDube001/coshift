@@ -3,14 +3,14 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kimiko"
+name = "coshift"
 version = "0.1.0"
 description = "Conservative Python code analysis and optimization tool"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
-    {name = "Kimiko Team"}
+    {name = "Pratham Dube"}
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -24,6 +24,11 @@ dependencies = [
     "cryptography>=42.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/PrathamDube001/coshift"
+Repository = "https://github.com/PrathamDube001/coshift.git"
+Issues = "https://github.com/PrathamDube001/coshift/issues"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
@@ -33,11 +38,11 @@ dev = [
 ]
 
 [project.scripts]
-kimiko = "kimiko.cli:main"
+coshift = "coshift.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["kimiko*"]
+include = ["coshift*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

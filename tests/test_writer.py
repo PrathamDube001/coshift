@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 import pytest
 
-import kimiko.writer as writer_module
-from kimiko.writer import (
+import coshift.writer as writer_module
+from coshift.writer import (
     create_new_text_file,
     ensure_directory,
     read_text_file,
@@ -156,7 +156,7 @@ class TestWriteAtomicText:
 
         if os.name == "nt":
             # On Windows we patch the handle-relative rename operation
-            import kimiko.writer as writer_module
+            import coshift.writer as writer_module
             with patch.object(
                 writer_module._WindowsWriter,
                 "_rename_relative",
@@ -165,7 +165,7 @@ class TestWriteAtomicText:
                 with pytest.raises(OSError, match="replace failed"):
                     write_atomic_text(path, "x = 2\n", metadata, trusted_root=tmp_path)
         else:
-            with patch("kimiko.writer.os.replace", side_effect=OSError("replace failed")):
+            with patch("coshift.writer.os.replace", side_effect=OSError("replace failed")):
                 with pytest.raises(OSError, match="replace failed"):
                     write_atomic_text(path, "x = 2\n", metadata, trusted_root=tmp_path)
 
@@ -1169,7 +1169,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         def failing_rename(self, source, parent, name):
             raise OSError("replace failed")
@@ -1194,7 +1194,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
 
@@ -1223,7 +1223,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
 
@@ -1252,7 +1252,7 @@ class TestWindowsWriterCleanupRace:
         collateral.write_bytes(b"COLLATERAL\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
 
@@ -1280,7 +1280,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
 
@@ -1323,7 +1323,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
         real_get_file_id = writer_module._WindowsWriter._get_file_id
@@ -1364,7 +1364,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
 
@@ -1405,7 +1405,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
         real_get_file_id = writer_module._WindowsWriter._get_file_id
@@ -1447,7 +1447,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
         real_create_temp = writer_module._WindowsWriter._create_temp
@@ -1498,7 +1498,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         def failing_rename(self, source, parent, name):
             raise OSError("replace failed")
@@ -1536,7 +1536,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_rename = writer_module._WindowsWriter._rename_relative
         real_create_temp = writer_module._WindowsWriter._create_temp
@@ -1585,7 +1585,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_delete_relative = writer_module._WindowsWriter._delete_relative
 
@@ -1625,7 +1625,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_create_temp = writer_module._WindowsWriter._create_temp
 
@@ -1673,7 +1673,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         real_create_temp = writer_module._WindowsWriter._create_temp
         real_get_file_id = writer_module._WindowsWriter._get_file_id
@@ -1727,7 +1727,7 @@ class TestWindowsWriterCleanupRace:
         path.write_bytes(b"x = 1\n")
         metadata = read_text_file(path)
 
-        import kimiko.writer as writer_module
+        import coshift.writer as writer_module
 
         def failing_rename(self, source, parent, name):
             raise OSError("replace failed")

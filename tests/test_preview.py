@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from kimiko.models import (
+from coshift.models import (
     AnalysisResult,
     OptimizationProposal,
     PolicyStatus,
@@ -13,7 +13,7 @@ from kimiko.models import (
     VerificationEvidence,
     VerificationMode,
 )
-from kimiko.preview import PreviewGenerator
+from coshift.preview import PreviewGenerator
 from tests.helpers import issue_test_evidence, make_test_transformer
 
 ORIGINAL_LOOP = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)"

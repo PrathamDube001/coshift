@@ -18,8 +18,8 @@ from pathlib import Path
 
 import pytest
 
-import kimiko.cli as cli
-from kimiko.models import (
+import coshift.cli as cli
+from coshift.models import (
     CandidatePattern,
     OptimizationProposal,
     PolicyStatus,
@@ -28,10 +28,10 @@ from kimiko.models import (
     VerificationEvidence,
     VerificationMode,
 )
-from kimiko.policy import RulePolicy
-from kimiko.rules import RULE_SPECS
-from kimiko.safety import SafetyAnalyzer
-from kimiko.writer import read_text_file, write_atomic_text
+from coshift.policy import RulePolicy
+from coshift.rules import RULE_SPECS
+from coshift.safety import SafetyAnalyzer
+from coshift.writer import read_text_file, write_atomic_text
 from tests.helpers import (
     candidate_for,
     issue_test_evidence,
@@ -203,7 +203,7 @@ def _pre_final_list_evidence(
 def _run_cli(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     """Run the CLI in a subprocess so production policy is exercised."""
     return subprocess.run(
-        [sys.executable, "-m", "kimiko", *args],
+        [sys.executable, "-m", "coshift", *args],
         capture_output=True,
         text=True,
         cwd=cwd,
@@ -986,7 +986,7 @@ class TestEvidenceIntegrity:
         assert not hasattr(VerificationEvidence, "_with_transformed_source")
 
     def test_private_issuance_requires_the_verifier_capability(self) -> None:
-        from kimiko.models import _issue_evidence
+        from coshift.models import _issue_evidence
 
         result = _safe_result(MEMBERSHIP_SOURCE)
         proposal = result.safe_proposals[0]
@@ -1286,7 +1286,7 @@ class TestEvidenceLocationBinding:
         )
 
     def test_multiple_legitimate_non_overlapping_edits_still_succeed(self) -> None:
-        from kimiko.analyzer import CodeAnalyzer
+        from coshift.analyzer import CodeAnalyzer
 
         source = "if 1 in [1, 2, 3] and 2 in [4, 5, 6]:\n    pass\n"
         expected = "if 1 in {1, 2, 3} and 2 in {4, 5, 6}:\n    pass\n"
@@ -1423,7 +1423,7 @@ class TestFinalizedEvidenceApplicationBoundary:
         assert decision.allowed is True
 
     def test_finalized_multi_edit_evidence_is_accepted(self) -> None:
-        from kimiko.analyzer import CodeAnalyzer
+        from coshift.analyzer import CodeAnalyzer
 
         source = "if 1 in [1, 2, 3] and 2 in [4, 5, 6]:\n    pass\n"
         expected = "if 1 in {1, 2, 3} and 2 in {4, 5, 6}:\n    pass\n"
@@ -1680,7 +1680,7 @@ class TestMixedNewlineSourceOffsets:
         ).allowed is True
 
     def test_transformer_reuses_verifier_line_table(self) -> None:
-        from kimiko import transformer, verifier
+        from coshift import transformer, verifier
 
         assert transformer._line_starts is verifier._line_starts
         assert transformer._line_content_end is verifier._line_content_end

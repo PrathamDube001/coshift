@@ -9,23 +9,23 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from kimiko.isolation.errors import ContractValidationError
-from kimiko.isolation.evidence import (
+from coshift.isolation.errors import ContractValidationError
+from coshift.isolation.evidence import (
     ConformanceOutcome,
     EscapeResistanceEvidence,
     ResourceEnforcementTest,
     SuiteEvidenceReport,
 )
-from kimiko.isolation.evidence import (
+from coshift.isolation.evidence import (
     TestResult as Result,
 )
-from kimiko.isolation.evidence import (
+from coshift.isolation.evidence import (
     TestResultEntry as ResultEntry,
 )
-from kimiko.isolation.evidence import (
+from coshift.isolation.evidence import (
     TestSuiteCategory as SuiteCategory,
 )
-from kimiko.isolation.evidence import (
+from coshift.isolation.evidence import (
     TestSuiteResult as SuiteResult,
 )
 

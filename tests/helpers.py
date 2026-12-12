@@ -11,7 +11,7 @@ policy subclass.
 
 from __future__ import annotations
 
-from kimiko.models import (
+from coshift.models import (
     _EVIDENCE_ISSUER_TOKEN,
     CandidatePattern,
     PolicyStatus,
@@ -21,9 +21,9 @@ from kimiko.models import (
     VerificationMode,
     _issue_evidence,
 )
-from kimiko.policy import PolicyDecision, RulePolicy
-from kimiko.transformer import CodeTransformer
-from kimiko.verifier import EquivalenceVerifier
+from coshift.policy import PolicyDecision, RulePolicy
+from coshift.transformer import CodeTransformer
+from coshift.verifier import EquivalenceVerifier
 
 
 class AllowListToSetInPolicy(RulePolicy):
@@ -88,7 +88,7 @@ def enabled_rule_values() -> list[str]:
 
 def candidate_for(source: str, rule_id: RuleID) -> CandidatePattern:
     """Return the first source-derived candidate for a rule."""
-    from kimiko.analyzer import CodeAnalyzer
+    from coshift.analyzer import CodeAnalyzer
 
     for candidate in CodeAnalyzer(source).find_candidates():
         if candidate.rule_id is rule_id:

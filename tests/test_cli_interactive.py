@@ -8,15 +8,15 @@ from pathlib import Path
 
 import pytest
 
-import kimiko.cli as cli
-from kimiko.confirmation import evaluate_confirmation as real_evaluate_confirmation
-from kimiko.discovery import (
+import coshift.cli as cli
+from coshift.confirmation import evaluate_confirmation as real_evaluate_confirmation
+from coshift.discovery import (
     DiscoveryIssue,
     DiscoveryIssueKind,
     DiscoveryResult,
     ExclusionPolicy,
 )
-from kimiko.discovery import discover_python_files as real_discover_python_files
+from coshift.discovery import discover_python_files as real_discover_python_files
 
 PROJECT_PATHS = (
     "config.py",
@@ -99,7 +99,7 @@ def _record_real_discovery(
         calls.append(root)
         return real_discover_python_files(root, exclusions=exclusions)
 
-    monkeypatch.setattr("kimiko.cli.discover_python_files", recording)
+    monkeypatch.setattr("coshift.cli.discover_python_files", recording)
     return calls
 
 
@@ -119,7 +119,7 @@ def _install_fixed_discovery(
         calls.append(root)
         return result
 
-    monkeypatch.setattr("kimiko.cli.discover_python_files", fixed)
+    monkeypatch.setattr("coshift.cli.discover_python_files", fixed)
     return calls
 
 
@@ -150,7 +150,7 @@ def _selected_paths_from_confirmation(output: str) -> tuple[str, ...]:
     """Extract the final selected path list from confirmed output."""
     final = output.split("Selection confirmed.", 1)[1]
     selected = final.split("Selected paths:", 1)[1]
-    selected = selected.split("Kimiko has recorded", 1)[0]
+    selected = selected.split("CoShift has recorded", 1)[0]
     return tuple(line.strip() for line in selected.splitlines() if line.strip())
 
 
@@ -162,7 +162,7 @@ def _run_cli(
 ) -> subprocess.CompletedProcess[str]:
     """Run the real module entry point in a separate process."""
     return subprocess.run(
-        [sys.executable, "-m", "kimiko", *args],
+        [sys.executable, "-m", "coshift", *args],
         cwd=cwd,
         input=input_text,
         capture_output=True,
@@ -193,7 +193,7 @@ class TestBareCommandWorkflow:
         captured = capsys.readouterr()
         assert exit_code == 0
         assert calls == [Path.cwd()]
-        assert "Kimiko - Python Files" in captured.out
+        assert "PROJECT" in captured.out
         assert "Project: project" in captured.out
         assert "outside.py" not in captured.out
         assert "inside.py" in captured.out
@@ -440,9 +440,9 @@ class TestConfirmationIntegration:
         assert exit_code == 0
         assert "Selection confirmed." in captured.out
         assert "Discovery: Complete" in captured.out
-        assert "Kimiko has recorded your selection." in captured.out
+        assert "CoShift has recorded your selection." in captured.out
         assert "Starting static analysis..." in captured.out
-        assert "Kimiko Analysis Summary" in captured.out
+        assert "ANALYSIS" in captured.out
         assert "No files were modified." in captured.out
         assert "=== Scanning:" not in captured.out
 
@@ -469,7 +469,7 @@ class TestConfirmationIntegration:
         assert (root / "config.py").read_bytes() == before
         # Should not run analysis when declined
         assert "Starting static analysis..." not in captured.out
-        assert "Kimiko Analysis Summary" not in captured.out
+        assert "ANALYSIS" not in captured.out
 
     def test_empty_confirmation_is_not_approval(
         self,
@@ -586,7 +586,7 @@ class TestIncompleteDiscovery:
         _install_fixed_discovery(monkeypatch, fixed)
         _install_answers(monkeypatch, ["1", ack_response])
         monkeypatch.setattr(
-            "kimiko.cli.evaluate_confirmation", _fail_if_analysis_path
+            "coshift.cli.evaluate_confirmation", _fail_if_analysis_path
         )
 
         exit_code = cli.main([])
@@ -648,7 +648,7 @@ class TestIncompleteDiscovery:
                 incomplete_discovery_acknowledged=incomplete_discovery_acknowledged,
             )
 
-        monkeypatch.setattr("kimiko.cli.evaluate_confirmation", recording)
+        monkeypatch.setattr("coshift.cli.evaluate_confirmation", recording)
 
         exit_code = cli.main([])
 
@@ -701,15 +701,15 @@ class TestScanCommand:
         monkeypatch.setattr(cli, "_read_user_input", _input_must_not_be_requested)
         monkeypatch.setattr(cli, "select_files", _fail_if_analysis_path)
         monkeypatch.setattr(
-            "kimiko.cli.evaluate_confirmation", _fail_if_analysis_path
+            "coshift.cli.evaluate_confirmation", _fail_if_analysis_path
         )
 
-        exit_code = cli.main(["scan"])
+        exit_code = cli.main(["scan", "--list"])
 
         captured = capsys.readouterr()
         assert exit_code == 0
         assert calls == [Path.cwd()]
-        assert "Kimiko - Python Files" in captured.out
+        assert "CoShift - Python Files" in captured.out
         assert "Discovered: 5 Python files" in captured.out
         assert "Discovery status: complete" in captured.out
         assert "Selection: " not in captured.out
@@ -732,10 +732,10 @@ class TestScanCommand:
         monkeypatch.setattr(cli, "_read_user_input", _input_must_not_be_requested)
         monkeypatch.setattr(cli, "select_files", _fail_if_analysis_path)
         monkeypatch.setattr(
-            "kimiko.cli.evaluate_confirmation", _fail_if_analysis_path
+            "coshift.cli.evaluate_confirmation", _fail_if_analysis_path
         )
 
-        exit_code = cli.main(["scan"])
+        exit_code = cli.main(["scan", "--list"])
 
         captured = capsys.readouterr()
         assert exit_code == 1
@@ -758,7 +758,7 @@ class TestScanCommand:
         monkeypatch.chdir(root)
         monkeypatch.setattr(cli, "_read_user_input", _input_must_not_be_requested)
 
-        exit_code = cli.main(["scan"])
+        exit_code = cli.main(["scan", "--list"])
 
         captured = capsys.readouterr()
         assert exit_code == 0
@@ -799,7 +799,7 @@ class TestRealProcessTerminalBehavior:
         root = _make_project(tmp_path)
         before = (root / "main.py").read_bytes()
 
-        result = _run_cli(["scan"], cwd=root, input_text="")
+        result = _run_cli(["scan", "--list"], cwd=root, input_text="")
 
         assert result.returncode == 0
         assert "Discovered: 5 Python files" in result.stdout
@@ -842,8 +842,8 @@ class TestInteractiveApplySecurity:
     ) -> None:
         """Declining Apply at the confirmation prompt leaves files unchanged.
 
-        Since the loop-to-comprehension rule is quarantined, there are no safe
-        proposals to apply.  The test verifies that when there are no safe
+        The loop iterates an unknown name, so conservative safety analysis
+        rejects the candidate.  The test verifies that when there are no safe
         optimizations, the file remains unchanged and the user is informed.
         """
         root = _make_project(tmp_path)
@@ -873,16 +873,15 @@ class TestInteractiveApplySecurity:
         """Apply rejects if transformed source differs from reviewed."""
         root = tmp_path / "project"
         root.mkdir()
-        # Use a source that will have a safe proposal when rules are enabled
-        # For now, we test the mechanism by mocking the review
-        # Since the loop rule is quarantined, we test the source change detection
+        # Use a simple source that has no candidate; this exercises the
+        # no-change path and confirms the file is unchanged.
         (root / "main.py").write_text("x = 1\n", encoding="utf-8")
         before = (root / "main.py").read_bytes()
         monkeypatch.chdir(root)
         _install_answers(monkeypatch, ["1", "y", "a", "y", "q"])
 
-        # No safe proposals are found because the loop rule remains quarantined.
-        # The important thing is that the file is unchanged
+        # No safe proposals are found for this source.  The important thing is
+        # that the file is unchanged.
         exit_code = cli.main([])
 
         capsys.readouterr()
@@ -905,7 +904,7 @@ class TestInteractiveApplySecurity:
 
         exit_code = cli.main([])
 
-        # File should be unchanged since no safe proposals (quarantined loop rule)
+        # File should be unchanged because this source has no safe proposal.
         assert exit_code == 0
         assert (root / "main.py").read_bytes() == before
 
@@ -941,14 +940,14 @@ class TestInteractiveApplySecurity:
     ) -> None:
         """Standalone cmd_apply still rejects incomplete discovery."""
         # Verify the check exists in the source code
-        with open("kimiko/cli.py") as f:
+        with open("coshift/cli.py") as f:
             content = f.read()
             assert "discovery.errors or discovery.skipped" in content
             assert "Refusing to apply because discovery did not complete safely" in content
 
         # Test that the logic is present in the function by reading the file directly
         import re
-        with open("kimiko/cli.py") as f:
+        with open("coshift/cli.py") as f:
             content = f.read()
         # Find the cmd_apply function - use a more precise regex that handles nested defs
         pattern = (
@@ -975,7 +974,7 @@ class TestInteractiveApplySecurity:
         _install_answers(monkeypatch, ["1", "y"])
 
         result = subprocess.run(
-            [sys.executable, "-m", "kimiko", "--json"],
+            [sys.executable, "-m", "coshift", "--json"],
             cwd=root,
             input="1\ny\n",
             capture_output=True,
@@ -1001,7 +1000,7 @@ class TestInteractiveRecheck:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Re-check reuses the confirmed project and renders one summary."""
-        root = _make_project(tmp_path, "Kimiko-E2E-Test")
+        root = _make_project(tmp_path, "CoShift-E2E-Test")
         before = {
             relative_path: (root / relative_path).read_bytes()
             for relative_path in PROJECT_PATHS
@@ -1035,9 +1034,9 @@ class TestInteractiveRecheck:
             assert discovery_root.resolve() == root.resolve()
             assert relative_paths == PROJECT_PATHS
 
-        recheck_output = captured.out.split("--- Re-check ---", 1)[1]
-        assert recheck_output.count("Kimiko Analysis Summary") == 1
-        assert "Project: Kimiko-E2E-Test" in recheck_output
+        recheck_output = captured.out.split("RE-CHECK", 1)[1]
+        assert recheck_output.count("ANALYSIS") == 1
+        assert "Project: CoShift-E2E-Test" in recheck_output
         assert "Project: project" not in recheck_output
         assert "Selected files: 5" in recheck_output
         assert recheck_output.count("No files were modified.") == 1
@@ -1051,7 +1050,7 @@ class TestInteractiveRecheck:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """A failed Re-check is reported once, returns non-zero, and never writes."""
-        root = _make_project(tmp_path, "Kimiko-E2E-Test")
+        root = _make_project(tmp_path, "CoShift-E2E-Test")
         target = root / "config.py"
         before = target.read_bytes()
         monkeypatch.chdir(root)
@@ -1073,10 +1072,10 @@ class TestInteractiveRecheck:
 
         captured = capsys.readouterr()
         assert exit_code == 1
-        recheck_output = captured.out.split("--- Re-check ---", 1)[1]
-        assert recheck_output.count("Kimiko Analysis Summary") == 1
-        assert "Project: Kimiko-E2E-Test" in recheck_output
-        assert "Other analysis errors: 1" in recheck_output
+        recheck_output = captured.out.split("RE-CHECK", 1)[1]
+        assert recheck_output.count("ANALYSIS") == 1
+        assert "Project: CoShift-E2E-Test" in recheck_output
+        assert "Other errors: 1" in recheck_output
         assert recheck_output.count("Analysis failed:") == 1
         assert "simulated re-check read failure" in recheck_output
         assert target.read_bytes() == before

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kimiko.isolation.approval import (
+from coshift.isolation.approval import (
     APPROVAL_MANIFEST_VERSION,
     APPROVAL_RECORD_VERSION,
     MAX_MANIFEST_BYTES,
@@ -31,8 +31,8 @@ from kimiko.isolation.approval import (
     _sign_approval_payload,
     load_approval_manifest,
 )
-from kimiko.isolation.contracts import BackendKind, validate_sha256_digest
-from kimiko.isolation.errors import ApprovalManifestError, ContractValidationError
+from coshift.isolation.contracts import BackendKind, validate_sha256_digest
+from coshift.isolation.errors import ApprovalManifestError, ContractValidationError
 
 
 def _digest(label: str) -> str:
@@ -128,7 +128,7 @@ def test_payload_expiry_is_exact_and_timezone_aware() -> None:
     expires = datetime(2026, 1, 2, tzinfo=timezone.utc)
     payload = _payload(issued_at=issued, expires_at=expires)
 
-    import kimiko.isolation.approval as approval_module
+    import coshift.isolation.approval as approval_module
     original_utcnow = approval_module._utcnow
 
     try:
@@ -215,7 +215,7 @@ def test_verified_approval_expiry() -> None:
     payload = _payload(issued_at=issued, expires_at=expires)
     signature = _sign_approval_payload(payload, private_key)
 
-    import kimiko.isolation.approval as approval_module
+    import coshift.isolation.approval as approval_module
     original_utcnow = approval_module._utcnow
 
     try:
@@ -779,7 +779,7 @@ def test_manifest_rejects_reparse_point(tmp_path: Path, monkeypatch: pytest.Monk
             )
         return real_lstat(path)
 
-    monkeypatch.setattr("kimiko.isolation.approval.os.lstat", fake_lstat)
+    monkeypatch.setattr("coshift.isolation.approval.os.lstat", fake_lstat)
     with pytest.raises(ApprovalManifestError, match="symlink|reparse"):
         _load_with_trust_root(path, trust_root)
 

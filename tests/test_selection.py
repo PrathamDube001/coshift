@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from kimiko.discovery import (
+from coshift.discovery import (
     DiscoveryIssue,
     DiscoveryIssueKind,
     DiscoveryResult,
     discover_python_files,
 )
-from kimiko.listing import ProjectListing, build_listing
-from kimiko.selection import (
+from coshift.listing import ProjectListing, build_listing
+from coshift.selection import (
     Selection,
     SelectionIssueKind,
     normalize_selection_path,

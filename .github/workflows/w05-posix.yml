@@ -46,9 +46,9 @@ jobs:
 
       - name: Full validation
         run: |
-          uv run python -m py_compile kimiko/writer.py tests/test_writer.py
-          uv run ruff check kimiko tests examples
-          uv run mypy kimiko
+          uv run python -m py_compile coshift/writer.py tests/test_writer.py
+          uv run ruff check coshift tests examples
+          uv run mypy coshift
           uv run pytest tests/test_writer.py -q
           uv run pytest -q
           git diff --check

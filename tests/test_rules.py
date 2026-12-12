@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import pytest
 
-from kimiko.models import RuleID, RuleMaturity, VerificationMode
-from kimiko.rules import (
+from coshift.models import RuleID, RuleMaturity, VerificationMode
+from coshift.rules import (
     RULE_SPECS,
     RuleSpec,
     get_rule_spec,

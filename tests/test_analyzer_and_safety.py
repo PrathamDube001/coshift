@@ -1,12 +1,12 @@
-"""Tests for kimiko.analyzer and kimiko.safety modules."""
+"""Tests for coshift.analyzer and coshift.safety modules."""
 
 import ast
 
 import pytest
 
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.models import RuleID
-from kimiko.safety import SafetyAnalyzer
+from coshift.analyzer import CodeAnalyzer
+from coshift.models import RuleID
+from coshift.safety import SafetyAnalyzer
 
 
 class TestAnalyzerLoopToComp:

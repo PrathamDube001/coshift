@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
-from kimiko.isolation.contracts import (
+from coshift.isolation.contracts import (
     MAX_ARG_COUNT,
     MAX_HOST_INPUT_BYTES,
     MAX_INPUT_FILE_BYTES,
@@ -39,7 +39,7 @@ from kimiko.isolation.contracts import (
     acquire_host_source_file,
     validate_host_source_path,
 )
-from kimiko.isolation.errors import ContractValidationError, HostInputError
+from coshift.isolation.errors import ContractValidationError, HostInputError
 
 
 def _digest(label: str) -> str:
@@ -282,7 +282,7 @@ def test_host_source_path_rejects_reparse_metadata(
             )
         return real_lstat(path)
 
-    monkeypatch.setattr("kimiko.isolation.contracts.os.lstat", fake_lstat)
+    monkeypatch.setattr("coshift.isolation.contracts.os.lstat", fake_lstat)
     with pytest.raises(ContractValidationError, match="symlink|reparse"):
         validate_host_source_path(source, root=root)
 
@@ -536,7 +536,7 @@ def test_host_source_path_does_not_resolve_symlink_parent(
     root.mkdir()
     source = root / "input.py"
     source.write_text("x", encoding="utf-8")
-    with patch("kimiko.isolation.contracts.os.lstat", wraps=os.lstat):
+    with patch("coshift.isolation.contracts.os.lstat", wraps=os.lstat):
         assert validate_host_source_path(source, root=root) == source.resolve()
 
 
@@ -691,7 +691,7 @@ def test_acquire_host_source_file_rejects_reparse(
             )
         return real_lstat(path)
 
-    monkeypatch.setattr("kimiko.isolation.contracts.os.lstat", fake_lstat)
+    monkeypatch.setattr("coshift.isolation.contracts.os.lstat", fake_lstat)
     with pytest.raises(HostInputError, match="symlink|reparse"):
         acquire_host_source_file("input.txt", root=root)
 

@@ -7,20 +7,20 @@ from pathlib import Path
 
 import pytest
 
-from kimiko.confirmation import (
+from coshift.confirmation import (
     ConfirmationNotApprovedError,
     ConfirmationResult,
     ConfirmationStatus,
     evaluate_confirmation,
 )
-from kimiko.discovery import (
+from coshift.discovery import (
     DiscoveryIssue,
     DiscoveryIssueKind,
     DiscoveryResult,
     discover_python_files,
 )
-from kimiko.listing import ListedFile, ProjectListing, build_listing
-from kimiko.selection import SelectionResult, select_files
+from coshift.listing import ListedFile, ProjectListing, build_listing
+from coshift.selection import SelectionResult, select_files
 
 
 def _write_source(path: Path, source: str = "value = 1\n") -> None:

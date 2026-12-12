@@ -16,16 +16,16 @@ import ast
 
 import pytest
 
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.models import (
+from coshift.analyzer import CodeAnalyzer
+from coshift.models import (
     OptimizationProposal,
     PolicyStatus,
     RuleID,
     VerificationEvidence,
     VerificationMode,
 )
-from kimiko.policy import PolicyDecision, PolicyViolation, RulePolicy
-from kimiko.transformer import (
+from coshift.policy import PolicyDecision, PolicyViolation, RulePolicy
+from coshift.transformer import (
     CodeTransformer,
     OverlappingSourceEditsError,
     _apply_source_edits,

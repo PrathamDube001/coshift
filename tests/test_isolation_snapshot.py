@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-import kimiko.isolation.probe as probe_module
-from kimiko.isolation.probe import (
+import coshift.isolation.probe as probe_module
+from coshift.isolation.probe import (
     LINUX_PROBE_CATALOG,
     PROBE_VERSION,
     SNAPSHOT_SCHEMA_VERSION,
