@@ -1,24 +1,80 @@
-# gitignore files for kimiko 
-# Python Cache
+# Python bytecode and caches
 __pycache__/
 *.py[cod]
 *$py.class
+*.so
+.Python
 
-# Kimiko Specific Backups
-*.bak
-
-# Testing
-.pytest_cache/
-.coverage
-
-# Packaging
-*.egg-info/
-build/
-dist/
-
-# Environments & Editors
-.vscode/
+# Virtual environments and local secrets
+.venv/
+venv/
+env/
+ENV/
 .env
 
-#Test cases
+# Static-analysis and test caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.pytype/
+.tox/
+.nox/
+
+# Coverage output
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Packaging and build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+wheelhouse/
+
+# Editor and operating-system artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs and local temporary directories
+*.log
+tmp/
+temp/
+
+# Backups and damaged files
+*.bak
+*.orig
+*.rej
+*.damaged
+*.damaged-backup
+
+# Temporary extraction directories for source-review archives
+_review_zip/
+_review_zip_full/
+*-source-review/
+
+# Local analysis corpus
 kimiko_test_corpus/
+
+LICENSE
+docs/audits/source-reviews/M1.5.1.2-review.zip
+docs/audits/source-reviews/M1.5.1.3-source-review.zip
+docs/audits/source-reviews/M1.5.1.4-source-review.zip
+docs/audits/source-reviews/M1.5.1.5-source-review.zip
+docs/audits/source-reviews/M1.5.2.1-apply-security-test-source-review.zip
+docs/audits/source-reviews/M1.5.2.1-final-source-review.zip
+docs/audits/source-reviews/M1.5.2.1-source-review.zip
+docs/audits/source-reviews/M1.5.2.2-final-writer-review.zip
+docs/audits/source-reviews/M1.5.2.2-writer-security-review.zip
+docs/audits/M1.5.4.1-independent-writer-security-review.md
+session.json

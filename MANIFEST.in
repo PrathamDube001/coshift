@@ -1,0 +1,5 @@
+# Ship the complete test suite in the source distribution so downstreams can
+# run it. Setuptools' default sdist rules only pick up tests/test*.py, which
+# omits tests/__init__.py and tests/helpers.py.
+include CHANGELOG.md
+recursive-include tests *.py

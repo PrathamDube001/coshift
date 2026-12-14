@@ -1,512 +1,564 @@
-"""Tests for kimiko.transformer module."""
+"""Tests for the conservative transformer boundary and source editing.
+
+``LOOP_TO_COMP``, ``LIST_TO_SET_IN``, ``SET_COMP``, ``DICT_COMP``, and
+``ANY_ALL_LOOP`` are production-qualified and enabled by default; the other two
+production rules remain quarantined and blocked under the production default
+policy.  Tests use a
+narrowly scoped
+test-only policy where necessary to exercise evidence attachment; private pure
+renderers and the exact source-edit utility are tested directly so
+implementation regressions are still visible.
+"""
+
+from __future__ import annotations
 
 import ast
+
 import pytest
-from kimiko.transformer import CodeTransformer
-from kimiko.analyzer import CodeAnalyzer
-from kimiko.safety import SafetyAnalyzer
-from kimiko.models import RuleID, CandidatePattern, OptimizationProposal, SafetyHazard
+
+from coshift.analyzer import CodeAnalyzer
+from coshift.models import (
+    OptimizationProposal,
+    PolicyStatus,
+    RuleID,
+    VerificationEvidence,
+    VerificationMode,
+)
+from coshift.policy import PolicyDecision, PolicyViolation, RulePolicy
+from coshift.transformer import (
+    CodeTransformer,
+    OverlappingSourceEditsError,
+    _apply_source_edits,
+    _has_comment_in_range,
+    _SourceEdit,
+)
+from tests.helpers import candidate_for, make_test_transformer
 
 
-class TestTransformCandidate:
-    """Tests for transform_candidate() method."""
+class _AllowLoopToCompPolicy(RulePolicy):
+    """Test-only policy that permits exactly LOOP_TO_COMP."""
 
-    def test_loop_to_comp_simple(self):
-        """Test simple loop to comprehension transformation."""
-        source = """result = []
-for x in items:
-    result.append(x * 2)"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        transformer = CodeTransformer()
-        transformed = transformer.transform_candidate(candidates[0])
-        assert "result = [x * 2 for x in items]" in transformed
-
-    def test_loop_to_comp_with_if_filter(self):
-        """Test loop with if filter to comprehension with if."""
-        source = """result = []
-for x in items:
-    if x > 0:
-        result.append(x * 2)"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        transformer = CodeTransformer()
-        transformed = transformer.transform_candidate(candidates[0])
-        assert "result = [x * 2 for x in items if x > 0]" in transformed
-
-    def test_dict_get_simple(self):
-        """Test dict.get() transformation."""
-        source = """if key in d:
-    val = d[key]
-else:
-    val = 0"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        transformer = CodeTransformer()
-        transformed = transformer.transform_candidate(candidates[0])
-        assert "val = d.get(key, 0)" in transformed
-
-    def test_list_to_set_in_simple(self):
-        """Test list to set in transformation."""
-        source = """if x in [1, 2, 3]:
-    pass"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        transformer = CodeTransformer()
-        transformed = transformer.transform_candidate(candidates[0])
-        assert "x in {1, 2, 3}" in transformed
-
-    def test_list_to_set_in_not_in(self):
-        """Test not in list to not in set transformation."""
-        source = """if x not in [1, 2, 3]:
-    pass"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        transformer = CodeTransformer()
-        transformed = transformer.transform_candidate(candidates[0])
-        assert "x not in {1, 2, 3}" in transformed
-
-    def test_list_to_set_in_deduplicates(self):
-        """Test that duplicate elements are deduplicated in set."""
-        source = """if x in [1, 2, 2, 3]:
-    pass"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        transformer = CodeTransformer()
-        transformed = transformer.transform_candidate(candidates[0])
-        # Should deduplicate 2
-        assert "x in {1, 2, 3}" in transformed
+    def evaluate_rule(self, rule_id: RuleID | str) -> PolicyDecision:
+        if rule_id is RuleID.LOOP_TO_COMP:
+            return PolicyDecision(
+                allowed=True,
+                status=PolicyStatus.ALLOWED,
+                reason="Test-only policy permits LOOP_TO_COMP",
+                rule_id=RuleID.LOOP_TO_COMP,
+            )
+        return super().evaluate_rule(rule_id)
 
 
-class TestTransformSourceSafe:
-    """Tests for transform_source() with safe code."""
+class _RejectAfterEvidenceValidationPolicy(_AllowLoopToCompPolicy):
+    """Test-only policy that validates evidence, then denies application."""
 
-    def test_safe_loop_transform(self):
-        """Test safe loop produces transformed code."""
-        source = """result = []
-for x in items:
-    result.append(x * 2)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 1
-        assert result.proposals[0].is_safe is True
-        assert "result = [x * 2 for x in items]" in result.transformed_source
-        assert "for x in items:" not in result.transformed_source
+    application_checks: list[tuple[bool, bool]]
+    reject_at: int
 
-    def test_safe_loop_with_if_filter(self):
-        """Test safe loop with if filter."""
-        source = """result = []
-for x in items:
-    if x > 0:
-        result.append(x * 2)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is True
-        assert "result = [x * 2 for x in items if x > 0]" in result.transformed_source
+    def __init__(self, reject_at: int = 1) -> None:
+        super().__init__()
+        object.__setattr__(self, "reject_at", reject_at)
+        object.__setattr__(self, "application_checks", [])
 
-    def test_safe_dict_get(self):
-        """Test safe dict.get transformation."""
-        source = """if key in d:
-    val = d[key]
-else:
-    val = 0"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is True
-        assert "val = d.get(key, 0)" in result.transformed_source
-        assert "if key in d:" not in result.transformed_source
-
-    def test_safe_list_to_set_in(self):
-        """Test safe list to set transformation."""
-        source = """if x in [1, 2, 3]:
-    pass"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is True
-        assert "x in {1, 2, 3}" in result.transformed_source
-
-    def test_multiple_safe_candidates(self):
-        """Test multiple safe candidates in same file."""
-        source = """# First loop
-result = []
-for x in items:
-    result.append(x * 2)
-
-# Second loop
-result2 = []
-for y in items:
-    result2.append(y + 1)
-
-# Dict get
-if key in d:
-    val = d[key]
-else:
-    val = 0
-
-# List to set
-if z in [1, 2, 3]:
-    pass"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 4
-        assert all(p.is_safe for p in result.proposals)
-        assert "result = [x * 2 for x in items]" in result.transformed_source
-        assert "result2 = [y + 1 for y in items]" in result.transformed_source
-        assert "val = d.get(key, 0)" in result.transformed_source
-        assert "z in {1, 2, 3}" in result.transformed_source
-
-    def test_transformed_code_executes_same(self):
-        """Test that transformed code produces same runtime behavior."""
-        source = """items = [1, 2, 3, 4, 5]
-result = []
-for x in items:
-    if x % 2 == 0:
-        result.append(x * 2)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-
-        # Execute both original and transformed
-        orig_locals = {}
-        exec(source, {}, orig_locals)
-        trans_locals = {}
-        exec(result.transformed_source, {}, trans_locals)
-
-        assert orig_locals["result"] == trans_locals["result"]
-        assert orig_locals["result"] == [4, 8]  # 2*2, 4*2
-
-
-class TestTransformSourceUnsafe:
-    """Tests for transform_source() with unsafe code."""
-
-    def test_unsafe_loop_scope_leak(self):
-        """Test loop with scope leak is blocked."""
-        source = """result = []
-for x in items:
-    result.append(x)
-print(x)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 1
-        assert result.proposals[0].is_safe is False
-        assert len(result.proposals[0].hazards) == 1
-        assert result.proposals[0].hazards[0].hazard_type == "SCOPE_LEAK"
-        assert result.transformed_source == source  # Unchanged
-
-    def test_unsafe_loop_self_reference(self):
-        """Test loop with self-reference is blocked."""
-        source = """unique = []
-for x in items:
-    if x not in unique:
-        unique.append(x)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is False
-        assert any(h.hazard_type == "SELF_REFERENCE" for h in result.proposals[0].hazards)
-        assert result.transformed_source == source
-
-    def test_unsafe_loop_walrus(self):
-        """Test loop with walrus operator is blocked."""
-        source = """result = []
-for x in items:
-    result.append((y := x * 2))"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is False
-        assert any(h.hazard_type == "SIDE_EFFECT_HAZARD" for h in result.proposals[0].hazards)
-        assert result.transformed_source == source
-
-    def test_unsafe_dict_get_eager_eval(self):
-        """Test dict.get with function call default is blocked."""
-        source = """if key in d:
-    val = d[key]
-else:
-    val = expensive_func()"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is False
-        assert any(h.hazard_type == "EAGER_EVALUATION_HAZARD" for h in result.proposals[0].hazards)
-        assert result.transformed_source == source
-
-    def test_unsafe_dict_get_reevaluation(self):
-        """Test dict.get with complex key expression is blocked."""
-        source = """if key in d:
-    val = d[key]
-else:
-    val = 0"""
-        analyzer = CodeAnalyzer(source)
-        candidates = analyzer.find_candidates()
-        # Manually make key complex
-        candidates[0].metadata["key_node"] = ast.Call(
-            func=ast.Name(id="get_key", ctx=ast.Load()), args=[], keywords=[]
+    def evaluate_application(
+        self,
+        proposal: OptimizationProposal,
+        *,
+        evidence: VerificationEvidence | None = None,
+        original_source: str | None = None,
+        transformed_source: str | None = None,
+    ) -> PolicyDecision:
+        decision = super().evaluate_application(
+            proposal,
+            evidence=evidence,
+            original_source=original_source,
+            transformed_source=transformed_source,
         )
-        safety = SafetyAnalyzer()
-        hazards = safety.check_candidate(candidates[0])
-        assert any(h.hazard_type == "EXPRESSION_REEVALUATION_HAZARD" for h in hazards)
+        self.application_checks.append(
+            (proposal.evidence is evidence, decision.allowed)
+        )
+        if len(self.application_checks) == self.reject_at and decision.allowed:
+            return PolicyDecision(
+                allowed=False,
+                status=PolicyStatus.INSUFFICIENT_EVIDENCE,
+                reason=(
+                    "Test-only application rejection after evidence validation"
+                ),
+                rule_id=proposal.rule_id,
+            )
+        return decision
 
-    def test_unsafe_list_to_set_unhashable(self):
-        """Test list to set with unhashable elements is blocked."""
-        source = """if x in [[1, 2], [3, 4], [5, 6]]:
-    pass"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is False
-        assert any(h.hazard_type == "UNHASHABLE_ELEMENT" for h in result.proposals[0].hazards)
-        assert result.transformed_source == source
-
-
-class TestTransformSourceMixed:
-    """Tests for transform_source() with mixed safe/unsafe code."""
-
-    def test_mixed_safe_and_unsafe_loops(self):
-        """Test file with both safe and unsafe loops."""
-        source = """# Safe loop
-result = []
-for x in items:
-    result.append(x * 2)
-
-# Unsafe loop (scope leak)
-result2 = []
-for y in items:
-    result2.append(y)
-print(y)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 2
-        assert result.proposals[0].is_safe is True
-        assert result.proposals[1].is_safe is False
-        # Safe one transformed
-        assert "result = [x * 2 for x in items]" in result.transformed_source
-        # Unsafe one unchanged
-        assert "for y in items:" in result.transformed_source
-        assert "print(y)" in result.transformed_source
-
-    def test_mixed_dict_get_safe_and_unsafe(self):
-        """Test file with both safe and unsafe dict.get patterns."""
-        source = """# Safe
-if key in d:
-    val = d[key]
-else:
-    val = 0
-
-# Unsafe (eager evaluation)
-if key2 in d2:
-    val2 = d2[key2]
-else:
-    val2 = expensive_func()"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 2
-        assert result.proposals[0].is_safe is True
-        assert result.proposals[1].is_safe is False
-        assert "val = d.get(key, 0)" in result.transformed_source
-        assert "expensive_func()" in result.transformed_source
-
-    def test_mixed_list_to_set_safe_and_unsafe(self):
-        """Test file with both safe and unsafe list to set patterns."""
-        source = """# Safe
-if x in [1, 2, 3]:
-    pass
-
-# Unsafe (unhashable)
-if y in [[1], [2], [3]]:
-    pass"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 2
-        assert result.proposals[0].is_safe is True
-        assert result.proposals[1].is_safe is False
-        assert "x in {1, 2, 3}" in result.transformed_source
-        assert "[[1], [2], [3]]" in result.transformed_source
-
-    def test_all_three_rules_mixed(self):
-        """Test file with all three rules, some safe some unsafe."""
-        source = """# Safe loop
-result = []
-for x in items:
-    result.append(x * 2)
-
-# Unsafe dict get
-if key in d:
-    val = d[key]
-else:
-    val = expensive()
-
-# Safe list to set
-if z in [1, 2, 3]:
-    pass"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 3
-        assert result.proposals[0].is_safe is True
-        assert result.proposals[1].is_safe is False
-        assert result.proposals[2].is_safe is True
-        assert "result = [x * 2 for x in items]" in result.transformed_source
-        assert "expensive()" in result.transformed_source
-        assert "z in {1, 2, 3}" in result.transformed_source
+PRIVATE_RENDER_CASES = [
+    (
+        RuleID.LOOP_TO_COMP,
+        "result = []\nfor x in items:\n    result.append(x * 2)",
+        "result = [x * 2 for x in items]",
+    ),
+    (
+        RuleID.LOOP_TO_COMP,
+        "result = []\nfor x in items:\n    if x > 0:\n        result.append(x * 2)",
+        "result = [x * 2 for x in items if x > 0]",
+    ),
+    (
+        RuleID.DICT_GET,
+        "if key in d:\n    val = d[key]\nelse:\n    val = 0",
+        "val = d.get(key, 0)",
+    ),
+    (
+        RuleID.LIST_TO_SET_IN,
+        "if x in [1, 2, 3]:\n    pass",
+        "x in {1, 2, 3}",
+    ),
+    (
+        RuleID.LIST_TO_SET_IN,
+        "if x not in [1, 2, 3]:\n    pass",
+        "x not in {1, 2, 3}",
+    ),
+    (
+        RuleID.LIST_TO_SET_IN,
+        "if x in [1, 2, 2, 3]:\n    pass",
+        "x in {1, 2, 3}",
+    ),
+    (
+        RuleID.SET_COMP,
+        "s = set()\nfor x in items:\n    s.add(x)",
+        "s = {x for x in items}",
+    ),
+    (
+        RuleID.DICT_COMP,
+        "d = {}\nfor k, v in items:\n    d[k] = v",
+        "d = {k: v for k, v in items}",
+    ),
+    (
+        RuleID.DICT_COMP,
+        "d = {}\nfor k, v in items:\n    d[k] = v * 2",
+        "d = {k: v * 2 for k, v in items}",
+    ),
+    (
+        RuleID.ANY_ALL_LOOP,
+        "found = False\nfor x in items:\n    if x > 0:\n        found = True\n        break",
+        "found = False\nfound = any((True for x in items if x > 0))",
+    ),
+    (
+        RuleID.IDENTITY_COMPARE,
+        "if x == None:\n    pass",
+        "x is None",
+    ),
+]
 
 
-class TestTransformSourceEdgeCases:
-    """Edge case tests for transform_source()."""
+class TestPublicTransformationBoundary:
+    """No public transformation may bypass quarantine or evidence."""
 
-    def test_no_candidates(self):
-        """Test source with no optimization candidates."""
-        source = """def foo():
-    x = 1
-    return x"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 0
-        assert result.transformed_source == source
+    @pytest.mark.parametrize(
+        "rule_id, source, expected_status",
+        [
+            (
+                RuleID.DICT_GET,
+                "if key in d:\n    val = d[key]\nelse:\n    val = 0",
+                PolicyStatus.RULE_QUARANTINED,
+            ),
+            (
+                RuleID.LIST_TO_SET_IN,
+                "if x in [1, 2, 3]:\n    pass",
+                PolicyStatus.ALLOWED,
+            ),
+            (
+                RuleID.SET_COMP,
+                "s = set()\nfor x in items:\n    s.add(x)",
+                PolicyStatus.ALLOWED,
+            ),
+        ],
+    )
+    def test_transform_candidate_is_blocked_for_every_rule(
+        self, rule_id, source, expected_status
+    ):
+        candidate = candidate_for(source, rule_id)
+        transformer = make_test_transformer()
+        with pytest.raises(PolicyViolation) as exc_info:
+            transformer.transform_candidate(candidate)
+        assert exc_info.value.decision.allowed is False
+        assert exc_info.value.decision.status is expected_status
 
-    def test_empty_source(self):
-        """Test empty source."""
-        source = ""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert len(result.proposals) == 0
-        assert result.transformed_source == ""
+    def test_transform_candidate_allows_safe_set_comp_by_default(self):
+        source = "s = set()\nfor x in [1, 2, 3]:\n    s.add(1)"
+        candidate = candidate_for(source, RuleID.SET_COMP)
+        transformed = make_test_transformer().transform_candidate(candidate)
+        assert transformed == "s = {1 for x in [1, 2, 3]}"
 
-    def test_nested_function_loops(self):
-        """Test loops inside functions."""
-        source = """def process():
-    result = []
-    for x in items:
-        result.append(x * 2)
-    return result"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is True
-        assert "result = [x * 2 for x in items]" in result.transformed_source
-        assert "def process():" in result.transformed_source
+    def test_transform_candidate_allows_safe_dict_comp_by_default(self):
+        source = "d = {}\nfor k, v in [(1, 2)]:\n    d[k] = v"
+        candidate = candidate_for(source, RuleID.DICT_COMP)
+        transformed = make_test_transformer().transform_candidate(candidate)
+        assert transformed == "d = {k: v for k, v in [(1, 2)]}"
 
-    def test_loop_in_if_block(self):
-        """Test loop inside if block."""
-        source = """if condition:
-    result = []
-    for x in items:
-        result.append(x * 2)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        assert result.proposals[0].is_safe is True
-        assert "result = [x * 2 for x in items]" in result.transformed_source
+    def test_transform_candidate_blocks_unsafe_dict_comp(self):
+        source = "d = {}\nfor k, v in items:\n    d[k] = v"
+        candidate = candidate_for(source, RuleID.DICT_COMP)
+        with pytest.raises(PolicyViolation) as exc_info:
+            make_test_transformer().transform_candidate(candidate)
+        assert exc_info.value.decision.allowed is False
+        assert exc_info.value.decision.status is PolicyStatus.ALLOWED
+        assert "safety" in exc_info.value.decision.reason.lower()
 
-    def test_proposal_fields_populated(self):
-        """Test that all proposal fields are properly populated."""
+    def test_transform_candidate_requires_exact_source(self):
+        candidate = candidate_for(
+            "result = []\nfor x in items:\n    result.append(x * 2)",
+            RuleID.LOOP_TO_COMP,
+        )
+        candidate.source_code = ""
+        with pytest.raises(PolicyViolation) as exc_info:
+            make_test_transformer().transform_candidate(candidate)
+        assert exc_info.value.decision.status is PolicyStatus.INSUFFICIENT_EVIDENCE
+
+    def test_transform_candidate_blocks_unsafe_loop_candidate(self):
         source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        prop = result.proposals[0]
-        assert prop.rule_id == RuleID.LOOP_TO_COMP
-        assert prop.lineno == 1
-        assert prop.original_code == "result = []\nfor x in items:\n    result.append(x * 2)"
-        assert "result = [x * 2 for x in items]" in prop.transformed_code
-        assert prop.is_safe is True
-        assert prop.hazards == []
-        assert prop.verified is True
-        assert "Verified:" in prop.verification_notes
+        candidate = candidate_for(source, RuleID.LOOP_TO_COMP)
+        with pytest.raises(PolicyViolation) as exc_info:
+            make_test_transformer().transform_candidate(candidate)
+        assert exc_info.value.decision.allowed is False
+        assert exc_info.value.decision.status is PolicyStatus.ALLOWED
+        assert "safety" in exc_info.value.decision.reason.lower()
 
-    def test_blocked_proposal_fields(self):
-        """Test that blocked proposals have correct fields."""
-        source = """result = []
-for x in items:
-    result.append(x)
-print(x)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        prop = result.proposals[0]
-        assert prop.is_safe is False
-        assert len(prop.hazards) > 0
-        assert prop.transformed_code == prop.original_code
-        assert prop.verified is False
-        assert "Blocked by SafetyAnalyzer" in prop.verification_notes
+    def test_transform_candidate_allows_safe_loop_by_default(self):
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x + 1)"
+        candidate = candidate_for(source, RuleID.LOOP_TO_COMP)
+        transformed = make_test_transformer().transform_candidate(candidate)
+        assert transformed == "result = [x + 1 for x in [1, 2, 3]]"
+
+    def test_transform_source_preserves_comments_and_final_newline(self):
+        source = "# heading\nresult = []\nfor x in items:\n    result.append(x * 2)\n"
+        result = make_test_transformer().transform_source(source)
+        assert result.transformed_source == source
+        assert result.transformed_source.endswith("\n")
 
 
-class TestTransformSourceAnalysisResult:
-    """Tests for AnalysisResult properties."""
+class TestPrivateRenderers:
+    """Pure renderers remain tested without creating an application bypass."""
 
-    def test_safe_proposals_property(self):
-        """Test safe_proposals returns only safe AND verified proposals."""
-        source = "# Safe\nresult = []\nfor x in items:\n    result.append(x)\n\n# Unsafe\nresult2 = []\nfor y in items:\n    result2.append(y)\nprint(y)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
-        # Now verified=True for safe proposals, so safe_proposals should have 1
-        assert len(result.safe_proposals) == 1
+    @pytest.mark.parametrize("rule_id, source, expected", PRIVATE_RENDER_CASES)
+    def test_render_candidate(self, rule_id, source, expected):
+        candidate = candidate_for(source, rule_id)
+        rendered = make_test_transformer()._render_candidate(candidate)
+        assert expected in rendered
+
+    def test_render_unknown_rule_fails_closed(self):
+        candidate = candidate_for(
+            "result = []\nfor x in items:\n    result.append(x * 2)",
+            RuleID.LOOP_TO_COMP,
+        )
+        candidate.rule_id = "unknown"  # type: ignore[assignment]
+        with pytest.raises(ValueError, match="No transformer implementation"):
+            make_test_transformer()._render_candidate(candidate)
+
+
+class TestSourceEdits:
+    """Exact source edit behavior for M0.3 findings."""
+
+    def test_multiline_list_replacement_uses_ast_offsets(self):
+        source = "if x in [\n    1,\n    2,\n    3,\n]:\n    pass\n"
+        candidate = candidate_for(source, RuleID.LIST_TO_SET_IN)
+        transformer = make_test_transformer()
+        transformed = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, transformed, source)
+        assert edit is not None
+        result = _apply_source_edits(source, [edit])
+        assert "if x in {1, 2, 3}:" in result
+        assert result.endswith("\n")
+        ast.parse(result)
+
+    def test_braces_inside_strings_are_not_special(self):
+        source = "if x in ['a}b', '{c', 'd']:\n    pass\n"
+        candidate = candidate_for(source, RuleID.LIST_TO_SET_IN)
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
+        result = _apply_source_edits(source, [edit])
+        assert "{'a}b', '{c', 'd'}" in result
+        ast.parse(result)
+
+    def test_same_line_non_overlapping_edits(self):
+        source = "if x in [1, 2, 3] and y in [4, 5, 6]:\n    pass\n"
+        candidates = [
+            candidate
+            for candidate in CodeAnalyzer(source).find_candidates()
+            if candidate.rule_id is RuleID.LIST_TO_SET_IN
+        ]
+        assert len(candidates) == 2
+        transformer = make_test_transformer()
+        edits = []
+        for candidate in candidates:
+            rendered = transformer._render_candidate(candidate)
+            edit = transformer._edit_for_candidate(candidate, rendered, source)
+            assert edit is not None
+            edits.append(edit)
+        result = _apply_source_edits(source, edits)
+        assert "x in {1, 2, 3}" in result
+        assert "y in {4, 5, 6}" in result
+        ast.parse(result)
+
+    def test_overlapping_edits_are_rejected(self):
+        source = "abcdef\n"
+        edits = [
+            _SourceEdit(0, 4, "x", RuleID.LIST_TO_SET_IN, 1, 1),
+            _SourceEdit(2, 6, "y", RuleID.LIST_TO_SET_IN, 1, 1),
+        ]
+        with pytest.raises(OverlappingSourceEditsError, match="overlap"):
+            _apply_source_edits(source, edits)
+
+    def test_duplicate_identical_edits_are_rejected(self):
+        source = "abcdef\n"
+        edits = [
+            _SourceEdit(1, 3, "x", RuleID.LIST_TO_SET_IN, 1, 1),
+            _SourceEdit(1, 3, "y", RuleID.LIST_TO_SET_IN, 1, 1),
+        ]
+        with pytest.raises(OverlappingSourceEditsError):
+            _apply_source_edits(source, edits)
+
+    def test_edit_outside_source_is_rejected(self):
+        with pytest.raises(OverlappingSourceEditsError, match="outside"):
+            _apply_source_edits(
+                "abc",
+                [_SourceEdit(2, 10, "x", RuleID.LIST_TO_SET_IN, 1, 1)],
+            )
+
+    def test_comment_inside_edit_range_is_detected(self):
+        source = "if x in [1, # comment\n    2, 3]:\n    pass\n"
+        candidates = CodeAnalyzer(source).find_candidates()
+        candidate = candidates[0]
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
+        assert _has_comment_in_range(source, edit.start, edit.end) is True
+
+    def test_comment_outside_edit_range_is_allowed(self):
+        source = "if x in [1, 2, 3]:  # preserve me\n    pass\n"
+        candidate = candidate_for(source, RuleID.LIST_TO_SET_IN)
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
+        # The expression edit does not cover the trailing comment.
+        assert _has_comment_in_range(source, edit.start, edit.end) is False
+        result = _apply_source_edits(source, [edit])
+        assert "# preserve me" in result
+
+    def test_whole_statement_comment_rejection_is_conservative(self):
+        source = "result = []  # keep\nfor x in items:\n    result.append(x)\n"
+        candidate = candidate_for(source, RuleID.LOOP_TO_COMP)
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
+        assert _has_comment_in_range(source, edit.start, edit.end) is True
+
+    def test_crlf_and_final_newline_are_preserved(self):
+        source = "if x in [1, 2, 3]:\r\n    pass\r\n"
+        candidate = candidate_for(source, RuleID.LIST_TO_SET_IN)
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
+        result = _apply_source_edits(source, [edit])
+        assert "\r\n" in result
+        assert result.endswith("\r\n")
+        ast.parse(result)
+
+    def test_source_without_final_newline_is_not_given_one(self):
+        source = "if x in [1, 2, 3]:\n    pass"
+        candidate = candidate_for(source, RuleID.LIST_TO_SET_IN)
+        transformer = make_test_transformer()
+        rendered = transformer._render_candidate(candidate)
+        edit = transformer._edit_for_candidate(candidate, rendered, source)
+        assert edit is not None
+        result = _apply_source_edits(source, [edit])
+        assert result.endswith("pass")
+        assert not result.endswith("\n")
+
+
+class TestBlockedProposalFields:
+    """Blocked proposals remain explicit and never look safe-and-verified."""
+
+    def test_blocked_loop_proposal_fields(self):
+        source = "result = []\nfor x in items:\n    result.append(x)\nprint(x)"
+        result = make_test_transformer().transform_source(source)
+        proposal = result.proposals[0]
+        assert proposal.is_safe is False
+        assert proposal.hazards
+        assert proposal.transformed_code == proposal.original_code
+        assert proposal.verified is False
+        assert proposal.evidence is None
+
+    def test_handle_missing_during_safety_is_blocked(self):
+        source = "result = []\nfor x in items:\n    result.append(danger(x))"
+        result = make_test_transformer().transform_source(source)
+        proposal = result.proposals[0]
+        assert proposal.is_safe is False
+        assert any(
+            hazard.hazard_type == "EXCEPTION_VISIBILITY"
+            for hazard in proposal.hazards
+        )
+        assert result.transformed_source == source
+
+
+class TestAnalysisResultProperties:
+    def test_no_safe_proposals_under_quarantine(self):
+        source = (
+            "# Safe-looking\nresult = []\nfor x in items:\n"
+            "    result.append(x)\n"
+        )
+        result = make_test_transformer().transform_source(source)
+        assert result.safe_proposals == []
         assert len(result.blocked_proposals) == 1
-        assert result.safe_proposals[0].is_safe is True
-        assert result.safe_proposals[0].verified is True
-        assert result.blocked_proposals[0].is_safe is False
 
 
-class TestIntegrationWithRuntime:
-    """Integration tests that verify runtime equivalence."""
+class TestTransformSourceEvidenceAttachment:
+    """Real transform_source evidence attachment and rollback behavior."""
 
-    def test_loop_comp_runtime_equivalence(self):
-        """Test runtime equivalence for loop to comprehension."""
-        source = "items = [1, 2, 3, 4, 5]\nresult = []\nfor x in items:\n    result.append(x * 2)\nprint(result)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
+    def test_transform_source_attaches_finalized_evidence(self):
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)\n"
+        policy = _AllowLoopToCompPolicy()
+        result = CodeTransformer(policy=policy).transform_source(
+            source, "sample.py"
+        )
 
-        orig_out = {}
-        exec(source, {}, orig_out)
-        trans_out = {}
-        exec(result.transformed_source, {}, trans_out)
+        assert result.transformed_source == "result = [x * 2 for x in [1, 2, 3]]\n"
+        assert len(result.proposals) == 1
+        proposal = result.proposals[0]
+        assert proposal.rule_id is RuleID.LOOP_TO_COMP
+        assert proposal.verified is True
+        assert proposal.evidence is not None
+        assert proposal.is_applicable is True
+        assert result.safe_proposals == [proposal]
+        assert proposal.evidence.validates(
+            proposal, result.original_source, result.transformed_source
+        )
+        assert proposal.evidence.verification_mode is VerificationMode.STATIC
 
-        # Note: original loop leaks 'x', comprehension doesn't - only compare relevant vars
-        assert orig_out.get("result") == trans_out.get("result")
-        assert orig_out.get("items") == trans_out.get("items")
+    def test_test_policy_is_narrow_and_default_policy_now_allows_loop(self):
+        default_decision = RulePolicy.default().evaluate_rule(
+            RuleID.LOOP_TO_COMP
+        )
+        assert default_decision.allowed is True
+        assert default_decision.status is PolicyStatus.ALLOWED
 
-    def test_dict_get_runtime_equivalence(self):
-        """Test runtime equivalence for dict.get."""
-        source = """d = {'a': 1, 'b': 2}
-key = 'a'
-if key in d:
-    val = d[key]
-else:
-    val = 0
-print(val)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
+        policy = _AllowLoopToCompPolicy()
+        assert policy.evaluate_rule(RuleID.LOOP_TO_COMP).allowed is True
+        assert (
+            policy.evaluate_rule(RuleID.DICT_GET).status
+            is PolicyStatus.RULE_QUARANTINED
+        )
 
-        orig_out = {}
-        exec(source, {}, orig_out)
-        trans_out = {}
-        exec(result.transformed_source, {}, trans_out)
+    def test_dynamic_verification_remains_unavailable(self):
+        decision = _AllowLoopToCompPolicy().evaluate_verification(
+            RuleID.LOOP_TO_COMP, VerificationMode.DYNAMIC
+        )
+        assert decision.allowed is False
+        assert decision.status is PolicyStatus.VERIFICATION_UNAVAILABLE
 
-        assert orig_out == trans_out
+    def test_application_rejection_rolls_back_evidence_and_state(self):
+        source = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)\n"
+        policy = _RejectAfterEvidenceValidationPolicy()
+        result = CodeTransformer(policy=policy).transform_source(
+            source, "sample.py"
+        )
 
-    def test_dict_get_missing_key_runtime(self):
-        """Test runtime equivalence for dict.get with missing key."""
-        source = """d = {'a': 1}
-key = 'b'
-if key in d:
-    val = d[key]
-else:
-    val = 0
-print(val)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
+        assert policy.application_checks == [(True, True)]
+        assert result.original_source == source
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert len(result.proposals) == 1
+        proposal = result.proposals[0]
+        assert proposal.evidence is None
+        assert proposal.verified is False
+        assert proposal.is_applicable is False
+        assert proposal.transformed_code == proposal.original_code
+        assert proposal.policy_status is PolicyStatus.INSUFFICIENT_EVIDENCE
+        assert proposal.policy_reason == (
+            "Test-only application rejection after evidence validation"
+        )
+        assert (
+            "Final evidence/application policy validation failed closed"
+            in proposal.verification_notes
+        )
 
-        orig_out = {}
-        exec(source, {}, orig_out)
-        trans_out = {}
-        exec(result.transformed_source, {}, trans_out)
+    def test_late_application_rejection_rolls_back_all_proposals(self):
+        source = (
+            "result = []\n"
+            "for x in [1, 2, 3]:\n"
+            "    result.append(x * 2)\n"
+            "other = []\n"
+            "for y in [4, 5, 6]:\n"
+            "    other.append(y + 1)\n"
+        )
+        policy = _RejectAfterEvidenceValidationPolicy(reject_at=2)
+        result = CodeTransformer(policy=policy).transform_source(
+            source, "sample.py"
+        )
 
-        assert orig_out == trans_out
+        assert policy.application_checks == [(True, True), (True, True)]
+        assert result.original_source == source
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert len(result.proposals) == 2
+        for proposal in result.proposals:
+            assert proposal.evidence is None
+            assert proposal.verified is False
+            assert proposal.is_applicable is False
+            assert proposal.transformed_code == proposal.original_code
+            assert proposal.policy_status is PolicyStatus.INSUFFICIENT_EVIDENCE
+            assert proposal.policy_reason == (
+                "Test-only application rejection after evidence validation"
+            )
 
-    def test_list_to_set_runtime_equivalence(self):
-        """Test runtime equivalence for list to set."""
-        source = """x = 2
-if x in [1, 2, 3]:
-    result = True
-else:
-    result = False
-print(result)"""
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source)
 
-        orig_out = {}
-        exec(source, {}, orig_out)
-        trans_out = {}
-        exec(result.transformed_source, {}, trans_out)
+class TestLoopToCompRemediationTransform:
+    """Unsafe LOOP_TO_COMP candidates never reach the transformed source."""
 
-        assert orig_out == trans_out
+    def test_bare_name_iterable_is_not_transformed(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)\n"
+        result = CodeTransformer(policy=_AllowLoopToCompPolicy()).transform_source(
+            source, "sample.py"
+        )
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert result.proposals[0].verified is False
+        assert any(
+            hazard.hazard_type == "EXCEPTION_VISIBILITY"
+            for hazard in result.proposals[0].hazards
+        )
+
+    def test_shadowing_loop_variable_is_not_transformed(self):
+        source = (
+            'x = "before"\n'
+            "result = []\n"
+            "for x in [1, 2, 3]:\n"
+            "    result.append(x)\n"
+        )
+        result = CodeTransformer(policy=_AllowLoopToCompPolicy()).transform_source(
+            source, "sample.py"
+        )
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert any(
+            hazard.hazard_type == "SCOPE_LEAK"
+            for hazard in result.proposals[0].hazards
+        )
+
+    def test_module_level_async_is_not_transformed(self):
+        source = (
+            "result = []\n"
+            "async for x in [1, 2, 3]:\n"
+            "    result.append(x * 2)\n"
+        )
+        result = CodeTransformer(policy=_AllowLoopToCompPolicy()).transform_source(
+            source, "sample.py"
+        )
+        assert result.transformed_source == source
+        assert result.safe_proposals == []
+        assert any(
+            hazard.hazard_type == "ASYNC_CONTEXT_INVALID"
+            for hazard in result.proposals[0].hazards
+        )

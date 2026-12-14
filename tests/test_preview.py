@@ -1,59 +1,95 @@
-"""Tests for kimiko.preview module."""
+"""Tests for preview rendering, including evidence-bound safe display."""
+
+from __future__ import annotations
 
 import json
-import pytest
-from kimiko.preview import PreviewGenerator
-from kimiko.models import (
+
+from coshift.models import (
     AnalysisResult,
     OptimizationProposal,
+    PolicyStatus,
     RuleID,
     SafetyHazard,
+    VerificationEvidence,
+    VerificationMode,
 )
-from kimiko.transformer import CodeTransformer
+from coshift.preview import PreviewGenerator
+from tests.helpers import issue_test_evidence, make_test_transformer
+
+ORIGINAL_LOOP = "result = []\nfor x in [1, 2, 3]:\n    result.append(x * 2)"
+TRANSFORMED_LOOP = "result = [x * 2 for x in [1, 2, 3]]"
+
+
+def _sealed_evidence(
+    proposal: OptimizationProposal,
+    original_source: str,
+    transformed_source: str,
+) -> VerificationEvidence:
+    return issue_test_evidence(
+        rule_id=proposal.rule_id,
+        original_source=original_source,
+        transformed_source=transformed_source,
+        lineno=proposal.lineno,
+        end_lineno=proposal.lineno,
+        original_code=proposal.original_code,
+        transformed_code=proposal.transformed_code,
+        target_variable=proposal.target_variable,
+        hazards=(),
+        policy_status=PolicyStatus.ALLOWED,
+        policy_reason="",
+        verification_mode=VerificationMode.STATIC,
+        notes="Verified: static checks passed",
+    )
+
+
+def _safe_proposal(original_source: str, transformed_source: str) -> OptimizationProposal:
+    proposal = OptimizationProposal(
+        rule_id=RuleID.LOOP_TO_COMP,
+        description="Optimize loop_to_comprehension",
+        lineno=1,
+        original_code=original_source,
+        transformed_code=transformed_source,
+        is_safe=True,
+        verified=True,
+        verification_notes="Verified: static checks passed",
+        target_variable="result",
+    )
+    proposal.evidence = _sealed_evidence(
+        proposal, original_source, transformed_source
+    )
+    return proposal
+
+
+def _safe_result() -> AnalysisResult:
+    proposal = _safe_proposal(ORIGINAL_LOOP, TRANSFORMED_LOOP)
+    return AnalysisResult(
+        file_path="test.py",
+        original_source=ORIGINAL_LOOP,
+        transformed_source=TRANSFORMED_LOOP,
+        proposals=[proposal],
+    )
 
 
 class TestGenerateUnifiedDiff:
-    """Tests for generate_unified_diff()."""
-
-    def test_diff_on_transformed_code(self):
-        """Test unified diff is generated for transformed code."""
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        preview = PreviewGenerator()
-        diff = preview.generate_unified_diff(result)
-
+    def test_diff_on_evidence_bound_change(self):
+        diff = PreviewGenerator().generate_unified_diff(_safe_result())
         assert "--- a/test.py" in diff
         assert "+++ b/test.py" in diff
         assert "-result = []" in diff
-        assert "-for x in items:" in diff
-        assert "+result = [x * 2 for x in items]" in diff
+        assert "-for x in [1, 2, 3]:" in diff
+        assert "+result = [x * 2 for x in [1, 2, 3]]" in diff
 
     def test_diff_returns_empty_on_unchanged(self):
-        """Test unified diff returns empty string when no changes."""
         source = "x = 1\ny = 2"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
+        result = make_test_transformer().transform_source(source, "test.py")
+        assert PreviewGenerator().generate_unified_diff(result) == ""
 
-        preview = PreviewGenerator()
-        diff = preview.generate_unified_diff(result)
-
-        assert diff == ""
-
-    def test_diff_returns_empty_on_unsafe(self):
-        """Test unified diff returns empty string when only unsafe proposals."""
-        source = "result = []\nfor x in items:\n    result.append(x)\nprint(x)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        preview = PreviewGenerator()
-        diff = preview.generate_unified_diff(result)
-
-        assert diff == ""
+    def test_diff_returns_empty_on_blocked_unsafe_proposal(self):
+        source = "result = []\nfor x in items:\n    result.append(x * 2)"
+        result = make_test_transformer().transform_source(source, "test.py")
+        assert PreviewGenerator().generate_unified_diff(result) == ""
 
     def test_diff_returns_empty_no_proposals(self):
-        """Test unified diff returns empty string when no proposals."""
         source = "x = 1"
         result = AnalysisResult(
             file_path="test.py",
@@ -61,64 +97,40 @@ class TestGenerateUnifiedDiff:
             transformed_source=source,
             proposals=[],
         )
-
-        preview = PreviewGenerator()
-        diff = preview.generate_unified_diff(result)
-
-        assert diff == ""
+        assert PreviewGenerator().generate_unified_diff(result) == ""
 
 
 class TestFormatProposalPreview:
-    """Tests for format_proposal_preview()."""
-
     def setup_method(self):
         self.preview = PreviewGenerator()
 
     def test_safe_verified_proposal(self):
-        """Test formatting safe & verified proposal."""
-        proposal = OptimizationProposal(
-            rule_id=RuleID.LOOP_TO_COMP,
-            description="Optimize loop_to_comprehension",
-            lineno=1,
-            original_code="result = []\nfor x in items:\n    result.append(x * 2)",
-            transformed_code="result = [x * 2 for x in items]",
-            is_safe=True,
-            verified=True,
-            verification_notes="Verified: all checks passed",
-        )
-
+        proposal = _safe_proposal(ORIGINAL_LOOP, TRANSFORMED_LOOP)
         output = self.preview.format_proposal_preview(proposal)
-
         assert "SAFE & VERIFIED" in output
         assert "Line 1 [loop_to_comprehension]" in output
         assert "- Original:" in output
         assert "+ Transformed:" in output
         assert "result = []" in output
-        assert "result = [x * 2 for x in items]" in output
-        assert "Verified: all checks passed" in output
+        assert "result = [x * 2 for x in [1, 2, 3]]" in output
+        assert "Verified: static checks passed" in output
 
     def test_safe_verified_proposal_with_color(self):
-        """Test formatting safe & verified proposal with ANSI colors."""
-        proposal = OptimizationProposal(
-            rule_id=RuleID.LOOP_TO_COMP,
-            description="Optimize loop_to_comprehension",
-            lineno=1,
-            original_code="result = []\nfor x in items:\n    result.append(x * 2)",
-            transformed_code="result = [x * 2 for x in items]",
-            is_safe=True,
-            verified=True,
-            verification_notes="Verified: all checks passed",
-        )
-
+        proposal = _safe_proposal(ORIGINAL_LOOP, TRANSFORMED_LOOP)
         output = self.preview.format_proposal_preview(proposal, color=True)
+        assert "\033[32m" in output
+        assert "\033[31m" in output
+        assert "\033[0m" in output
 
-        assert "\033[32m" in output  # Green for SAFE & VERIFIED
-        assert "\033[31m" in output  # Red for - Original
-        assert "\033[32m" in output  # Green for + Transformed
-        assert "\033[0m" in output  # Reset
+    def test_promoted_proposal_is_safe_and_verified(self):
+        source = ORIGINAL_LOOP
+        result = make_test_transformer().transform_source(source)
+        output = self.preview.format_proposal_preview(result.proposals[0])
+        assert "SAFE & VERIFIED" in output
+        assert "DISABLED (POLICY)" not in output
+        assert "quarantined" not in output.lower()
 
     def test_blocked_unsafe_proposal(self):
-        """Test formatting blocked unsafe proposal."""
         proposal = OptimizationProposal(
             rule_id=RuleID.LOOP_TO_COMP,
             description="Optimize loop_to_comprehension",
@@ -136,9 +148,7 @@ class TestFormatProposalPreview:
                 )
             ],
         )
-
         output = self.preview.format_proposal_preview(proposal)
-
         assert "BLOCKED (UNSAFE)" in output
         assert "Original:" in output
         assert "Hazards:" in output
@@ -147,7 +157,6 @@ class TestFormatProposalPreview:
         assert "(line 1)" in output
 
     def test_blocked_unsafe_proposal_with_color(self):
-        """Test formatting blocked unsafe proposal with ANSI colors."""
         proposal = OptimizationProposal(
             rule_id=RuleID.LOOP_TO_COMP,
             description="Optimize loop_to_comprehension",
@@ -156,67 +165,49 @@ class TestFormatProposalPreview:
             transformed_code="result = []\nfor x in items:\n    result.append(x)",
             is_safe=False,
             verified=False,
-            hazards=[
-                SafetyHazard("SCOPE_LEAK", "Loop variable leaks", 1),
-            ],
+            hazards=[SafetyHazard("SCOPE_LEAK", "Loop variable leaks", 1)],
         )
-
         output = self.preview.format_proposal_preview(proposal, color=True)
-
-        assert "\033[31m" in output  # Red for BLOCKED
-        assert "\033[0m" in output  # Reset
+        assert "\033[31m" in output
+        assert "\033[0m" in output
 
     def test_rolled_back_unverified_proposal(self):
-        """Test formatting rolled back unverified proposal."""
         proposal = OptimizationProposal(
             rule_id=RuleID.LOOP_TO_COMP,
             description="Optimize loop_to_comprehension",
             lineno=1,
-            original_code="result = []\nfor x in items:\n    result.append(x * 2)",
-            transformed_code="result = []\nfor x in items:\n    result.append(x * 2)",
+            original_code=ORIGINAL_LOOP,
+            transformed_code=ORIGINAL_LOOP,
             is_safe=True,
             verified=False,
             verification_notes="Verification failed: some reason",
         )
-
         output = self.preview.format_proposal_preview(proposal)
-
         assert "ROLLED BACK (UNVERIFIED)" in output
         assert "Rollback Reason: Verification failed: some reason" in output
 
     def test_rolled_back_unverified_proposal_with_color(self):
-        """Test formatting rolled back unverified proposal with ANSI colors."""
         proposal = OptimizationProposal(
             rule_id=RuleID.LOOP_TO_COMP,
             description="Optimize loop_to_comprehension",
             lineno=1,
-            original_code="result = []\nfor x in items:\n    result.append(x * 2)",
-            transformed_code="result = []\nfor x in items:\n    result.append(x * 2)",
+            original_code=ORIGINAL_LOOP,
+            transformed_code=ORIGINAL_LOOP,
             is_safe=True,
             verified=False,
             verification_notes="Verification failed",
         )
-
         output = self.preview.format_proposal_preview(proposal, color=True)
-
-        assert "\033[33m" in output  # Yellow for ROLLED BACK
-        assert "\033[0m" in output  # Reset
+        assert "\033[33m" in output
+        assert "\033[0m" in output
 
 
 class TestFormatAnalysisReport:
-    """Tests for format_analysis_report()."""
-
     def setup_method(self):
         self.preview = PreviewGenerator()
 
     def test_report_with_safe_verified(self):
-        """Test report with safe & verified proposals."""
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        report = self.preview.format_analysis_report(result)
-
+        report = self.preview.format_analysis_report(_safe_result())
         assert "File: test.py" in report
         assert "Total candidates: 1" in report
         assert "Safe & Verified: 1" in report
@@ -225,44 +216,25 @@ class TestFormatAnalysisReport:
         assert "--- a/test.py" in report
 
     def test_report_show_diff_false(self):
-        """Test report with show_diff=False omits diff section."""
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        report = self.preview.format_analysis_report(result, show_diff=False)
-
+        report = self.preview.format_analysis_report(_safe_result(), show_diff=False)
         assert "Unified Diff" not in report
         assert "--- a/test.py" not in report
 
     def test_report_show_blocked_false(self):
-        """Test report with show_blocked=False omits blocked section."""
         source = "result = []\nfor x in items:\n    result.append(x)\nprint(x)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
+        result = make_test_transformer().transform_source(source, "test.py")
         report = self.preview.format_analysis_report(result, show_blocked=False)
-
         assert "Blocked / Unverified Proposals" not in report
 
-    def test_report_mixed_safe_and_unsafe(self):
-        """Test report with both safe and unsafe proposals."""
-        source = (
-            "result = []\nfor x in items:\n    result.append(x * 2)\n"
-            "result2 = []\nfor y in items:\n    result2.append(y)\nprint(y)"
+    def test_report_promoted_candidate(self):
+        report = self.preview.format_analysis_report(
+            make_test_transformer().transform_source(ORIGINAL_LOOP, "test.py")
         )
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        report = self.preview.format_analysis_report(result)
-
         assert "Safe & Verified: 1" in report
-        assert "Blocked/Unverified: 1" in report
-        assert "Safe & Verified Proposals" in report
-        assert "Blocked / Unverified Proposals" in report
+        assert "Blocked/Unverified: 0" in report
+        assert "SAFE & VERIFIED" in report
 
     def test_report_zero_candidates(self):
-        """Test report with zero candidates."""
         source = "x = 1\ny = 2"
         result = AnalysisResult(
             file_path="test.py",
@@ -270,40 +242,25 @@ class TestFormatAnalysisReport:
             transformed_source=source,
             proposals=[],
         )
-
         report = self.preview.format_analysis_report(result)
-
         assert "File: test.py" in report
         assert "Total candidates: 0" in report
         assert "Safe & Verified: 0" in report
         assert "No changes proposed" in report
 
     def test_report_no_changes_message(self):
-        """Test 'No changes proposed' message when no safe changes."""
         source = "result = []\nfor x in items:\n    result.append(x)\nprint(x)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
+        result = make_test_transformer().transform_source(source, "test.py")
         report = self.preview.format_analysis_report(result)
-
         assert "No changes proposed (original behavior and source preserved)" in report
 
 
 class TestFormatJsonReport:
-    """Tests for format_json_report()."""
-
     def setup_method(self):
         self.preview = PreviewGenerator()
 
     def test_json_report_structure(self):
-        """Test JSON report has correct structure."""
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        json_str = self.preview.format_json_report(result)
-        data = json.loads(json_str)
-
+        data = json.loads(self.preview.format_json_report(_safe_result()))
         assert data["file_path"] == "test.py"
         assert data["has_changes"] is True
         assert data["summary"]["total_candidates"] == 1
@@ -313,14 +270,7 @@ class TestFormatJsonReport:
         assert "unified_diff" in data
 
     def test_json_report_proposal_fields(self):
-        """Test JSON proposal contains all required fields."""
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        json_str = self.preview.format_json_report(result)
-        data = json.loads(json_str)
-
+        data = json.loads(self.preview.format_json_report(_safe_result()))
         prop = data["proposals"][0]
         assert prop["rule_id"] == "loop_to_comprehension"
         assert "description" in prop
@@ -331,9 +281,9 @@ class TestFormatJsonReport:
         assert prop["verified"] is True
         assert "verification_notes" in prop
         assert prop["hazards"] == []
+        assert prop["applicable"] is True
 
     def test_json_report_hazards_serialization(self):
-        """Test JSON serializes hazards correctly."""
         proposal = OptimizationProposal(
             rule_id=RuleID.LOOP_TO_COMP,
             description="Optimize loop",
@@ -353,10 +303,7 @@ class TestFormatJsonReport:
             transformed_source="code",
             proposals=[proposal],
         )
-
-        json_str = self.preview.format_json_report(result)
-        data = json.loads(json_str)
-
+        data = json.loads(self.preview.format_json_report(result))
         hazards = data["proposals"][0]["hazards"]
         assert len(hazards) == 2
         assert hazards[0]["hazard_type"] == "SCOPE_LEAK"
@@ -365,7 +312,6 @@ class TestFormatJsonReport:
         assert hazards[1]["hazard_type"] == "SIDE_EFFECT_HAZARD"
 
     def test_json_report_no_candidates(self):
-        """Test JSON report with no candidates."""
         source = "x = 1"
         result = AnalysisResult(
             file_path="test.py",
@@ -373,10 +319,7 @@ class TestFormatJsonReport:
             transformed_source=source,
             proposals=[],
         )
-
-        json_str = self.preview.format_json_report(result)
-        data = json.loads(json_str)
-
+        data = json.loads(self.preview.format_json_report(result))
         assert data["file_path"] == "test.py"
         assert data["has_changes"] is False
         assert data["summary"]["total_candidates"] == 0
@@ -384,75 +327,49 @@ class TestFormatJsonReport:
         assert data["unified_diff"] == ""
 
     def test_json_report_unified_diff_inclusion(self):
-        """Test JSON report includes unified diff."""
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        json_str = self.preview.format_json_report(result)
-        data = json.loads(json_str)
-
-        assert "unified_diff" in data
+        data = json.loads(self.preview.format_json_report(_safe_result()))
         assert "--- a/test.py" in data["unified_diff"]
         assert "+++ b/test.py" in data["unified_diff"]
 
+    def test_json_report_promoted_proposal_is_verified(self):
+        result = make_test_transformer().transform_source(ORIGINAL_LOOP, "test.py")
+        data = json.loads(self.preview.format_json_report(result))
+        prop = data["proposals"][0]
+        assert data["has_changes"] is True
+        assert prop["verified"] is True
+        assert prop["applicable"] is True
+        assert prop["policy_status"] == "allowed"
+
 
 class TestEndToEndIntegration:
-    """End-to-end integration tests."""
-
-    def test_transform_then_preview(self):
-        """Test full pipeline: transform then preview."""
-        source = (
-            "result = []\nfor x in items:\n    result.append(x * 2)\n"
-            "result2 = []\nfor y in items:\n    result2.append(y)\nprint(y)"
-        )
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        preview = PreviewGenerator()
-        report = preview.format_analysis_report(result)
-
-        # Should have one safe, one unsafe
+    def test_public_pipeline_reports_safe(self):
+        source = ORIGINAL_LOOP
+        result = make_test_transformer().transform_source(source, "test.py")
+        report = PreviewGenerator().format_analysis_report(result)
         assert "Safe & Verified: 1" in report
-        assert "Blocked/Unverified: 1" in report
-        assert "Unified Diff" in report
+        assert "Blocked/Unverified: 0" in report
         assert "--- a/test.py" in report
 
     def test_json_then_validate(self):
-        """Test JSON report can be parsed and validated."""
-        source = "result = []\nfor x in items:\n    result.append(x * 2)"
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        preview = PreviewGenerator()
-        json_str = preview.format_json_report(result)
-        data = json.loads(json_str)
-
-        # Validate structure
+        result = make_test_transformer().transform_source(ORIGINAL_LOOP, "test.py")
+        data = json.loads(PreviewGenerator().format_json_report(result))
         assert isinstance(data["summary"], dict)
         assert isinstance(data["proposals"], list)
         assert isinstance(data["unified_diff"], str)
-
-        # Verify counts match
         assert data["summary"]["total_candidates"] == len(data["proposals"])
         assert data["summary"]["safe_verified_count"] == sum(
-            1 for p in data["proposals"] if p["is_safe"] and p["verified"]
+            1 for p in data["proposals"] if p["applicable"]
         )
 
-    def test_preview_all_three_rules(self):
-        """Test preview with all three rule types."""
+    def test_preview_all_three_rules_blocked(self):
         source = (
             "result = []\nfor x in items:\n    result.append(x * 2)\n"
             "if key in d:\n    val = d[key]\nelse:\n    val = 0\n"
             "if z in [1, 2, 3]:\n    pass"
         )
-        transformer = CodeTransformer()
-        result = transformer.transform_source(source, "test.py")
-
-        preview = PreviewGenerator()
-        report = preview.format_analysis_report(result)
-
+        result = make_test_transformer().transform_source(source, "test.py")
+        report = PreviewGenerator().format_analysis_report(result)
         assert "loop_to_comprehension" in report
         assert "dict_get_default" in report
         assert "list_to_set_in" in report
-        assert "Safe & Verified: 3" in report
+        assert "Safe & Verified: 0" in report
