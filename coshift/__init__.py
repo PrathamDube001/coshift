@@ -23,7 +23,7 @@ from coshift.safety import SafetyAnalyzer
 from coshift.transformer import CodeTransformer
 from coshift.verifier import EquivalenceVerifier, VerificationResult
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "RuleID",

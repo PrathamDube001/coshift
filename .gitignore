@@ -65,8 +65,8 @@ _review_zip_full/
 
 # Local analysis corpus
 kimiko_test_corpus/
+coshift_test_corpus/
 
-LICENSE
 docs/audits/source-reviews/M1.5.1.2-review.zip
 docs/audits/source-reviews/M1.5.1.3-source-review.zip
 docs/audits/source-reviews/M1.5.1.4-source-review.zip

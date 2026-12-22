@@ -1,21 +1,21 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "coshift"
-version = "0.1.0"
+version = "0.2.0"
 description = "Conservative Python code analysis and optimization tool"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Pratham Dube"}
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -31,7 +31,7 @@ Issues = "https://github.com/PrathamDube001/coshift/issues"
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0",
+    "pytest>=8.0.0",
     "pytest-cov>=4.0",
     "mypy>=1.0",
     "ruff>=0.1.0",
@@ -43,6 +43,9 @@ coshift = "coshift.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["coshift*"]
+
+[tool.setuptools.package-data]
+"coshift.validation" = ["schemas/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -57,6 +57,21 @@ from coshift.ui import (
     render_scan_screen,
     render_tree_screen,
 )
+from coshift.validation.engine import (
+    EXIT_USAGE_ERROR,
+    ValidationResult,
+    run_validation,
+)
+from coshift.validation.models import ToolName
+from coshift.validation.reporting import (
+    format_selected_tools_line,
+    format_validation_context_lines,
+    format_validation_diagnostic_lines,
+    format_validation_summary_lines,
+    format_validation_target_line,
+    validation_result_to_json,
+)
+from coshift.validation.tools import DEFAULT_TIMEOUT_SECONDS, parse_tools
 from coshift.writer import (
     FileContent,
     create_new_text_file,
@@ -1614,10 +1629,235 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+_VALIDATION_UNSUPPORTED_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("enable_rule", "--enable-rule"),
+    ("no_blocked", "--no-blocked"),
+    ("no_diff", "--no-diff"),
+)
+
+_VALIDATION_COMMANDS = frozenset({"lint", "typecheck", "tester"})
+
+_TIMEOUT_ERROR_DETAIL = "timeout_seconds must be a positive finite number."
+
+
+def _parse_validation_timeout(raw_timeout: object) -> float:
+    """Parse a CLI timeout token without letting argparse bypass JSON errors.
+
+    Numeric strings are converted to ``float`` and passed through the existing
+    engine/runner timeout safety checks.  Non-numeric, empty, and whitespace-only
+    tokens fail closed here with the same requirement text used by the engine.
+    """
+    if isinstance(raw_timeout, str):
+        text = raw_timeout.strip()
+        if text:
+            try:
+                return float(text)
+            except ValueError:
+                pass
+    raise ValueError(_TIMEOUT_ERROR_DETAIL)
+
+
+def _normalize_validation_tools(tools: object) -> tuple[ToolName, ...]:
+    """Return normalized tools for usage-error reports, or empty if invalid."""
+    if not isinstance(tools, str):
+        return ()
+    try:
+        return parse_tools(tools)
+    except ValueError:
+        return ()
+
+
+def _requested_validation_target(target: object) -> Path | None:
+    """Return the requested target path for usage-error reports."""
+    if isinstance(target, Path):
+        return target
+    if isinstance(target, str) and target.strip():
+        try:
+            return Path(target)
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _validation_usage_error_result(
+    args: argparse.Namespace,
+    *,
+    tools: str,
+    message: str,
+) -> ValidationResult:
+    """Build a schema-compatible result for a CLI validation usage error."""
+    return ValidationResult(
+        selected_tools=_normalize_validation_tools(tools),
+        tool_results=(),
+        requested_target=_requested_validation_target(
+            getattr(args, "path", None)
+        ),
+        target=None,
+        error=message,
+        exit_code=EXIT_USAGE_ERROR,
+    )
+
+
+def _emit_validation_json(result: ValidationResult) -> int:
+    """Write one complete validation JSON document to stdout.
+
+    The document is fully serialized before any stdout write so failures never
+    leave partial JSON on stdout.  Top-level engine/usage errors are also
+    mirrored to stderr as human-readable diagnostics.
+    """
+    try:
+        document = validation_result_to_json(result)
+    except Exception as exc:  # noqa: BLE001 - never emit partial JSON
+        print_error(
+            "Error: Failed to serialize validation report: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return 1
+    sys.stdout.write(document + "\n")
+    sys.stdout.flush()
+    if result.error is not None:
+        print_error(f"Error: {result.error}")
+    return result.exit_code
+
+
+def _report_validation_result(
+    result: ValidationResult, *, theme: Theme | None = None
+) -> None:
+    """Print the terminal validation report with stream separation.
+
+    Color, when enabled through the existing ``--color`` option, is applied
+    only to CoShift-generated labels, headings, diagnostics, and summary
+    lines.  Raw tool stdout and stderr are always written unchanged to their
+    respective streams.
+    """
+    safe_print(format_validation_target_line(result, theme=theme))
+    for line in format_validation_context_lines(result, theme=theme):
+        safe_print(line)
+    safe_print(format_selected_tools_line(result, theme=theme))
+    for line in format_validation_diagnostic_lines(result, theme=theme):
+        safe_print(line)
+    for tool_result in result.tool_results:
+        if tool_result.stdout:
+            safe_print("")
+            stdout_heading = f"--- {tool_result.tool.value} stdout ---"
+            if theme is not None:
+                stdout_heading = theme.accent(stdout_heading, bold=True)
+            safe_print(stdout_heading)
+            safe_print(
+                tool_result.stdout,
+                end="" if tool_result.stdout.endswith("\n") else "\n",
+            )
+        if tool_result.stderr:
+            safe_print_stderr("")
+            stderr_heading = f"--- {tool_result.tool.value} stderr ---"
+            if theme is not None:
+                stderr_heading = theme.accent(stderr_heading, bold=True)
+            safe_print_stderr(stderr_heading)
+            safe_print_stderr(
+                tool_result.stderr,
+                end="" if tool_result.stderr.endswith("\n") else "\n",
+            )
+    safe_print("")
+    for line in format_validation_summary_lines(result, theme=theme):
+        safe_print(line)
+    if result.error is not None:
+        print_error(f"Error: {result.error}")
+
+
+def _cmd_validation(args: argparse.Namespace, *, tools: str) -> int:
+    """Run validation-only mode through the approved validation engine."""
+    json_mode = bool(getattr(args, "json", False))
+    for attribute, flag in _VALIDATION_UNSUPPORTED_OPTIONS:
+        if bool(getattr(args, attribute, False)):
+            message = f"{flag} is not supported in validation mode."
+            if json_mode:
+                return _emit_validation_json(
+                    _validation_usage_error_result(
+                        args, tools=tools, message=message
+                    )
+                )
+            print_error(f"Error: {message}")
+            return EXIT_USAGE_ERROR
+
+    target = getattr(args, "path", None)
+    if not isinstance(target, (str, Path)):
+        message = "Validation target must be a Path or non-empty string."
+        if json_mode:
+            return _emit_validation_json(
+                _validation_usage_error_result(
+                    args, tools=tools, message=message
+                )
+            )
+        print_error(f"Error: {message}")
+        return EXIT_USAGE_ERROR
+
+    raw_timeout = getattr(args, "timeout", None)
+    if raw_timeout is None:
+        timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+    else:
+        try:
+            timeout_seconds = _parse_validation_timeout(raw_timeout)
+        except ValueError as timeout_exc:
+            message = f"Invalid timeout: {timeout_exc}"
+            # Preserve engine precedence: invalid tool selection is reported
+            # before timeout failures.
+            try:
+                parse_tools(tools)
+            except ValueError as tool_exc:
+                message = f"Invalid tool selection: {tool_exc}"
+            usage_result = _validation_usage_error_result(
+                args, tools=tools, message=message
+            )
+            if json_mode:
+                return _emit_validation_json(usage_result)
+            _report_validation_result(usage_result, theme=_ui_theme(args))
+            return usage_result.exit_code
+
+    result = run_validation(
+        target,
+        tools=tools,
+        timeout_seconds=timeout_seconds,
+    )
+    if json_mode:
+        return _emit_validation_json(result)
+    _report_validation_result(result, theme=_ui_theme(args))
+    return result.exit_code
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    """Run Ruff through the validation engine."""
+    return _cmd_validation(args, tools="lint")
+
+
+def cmd_typecheck(args: argparse.Namespace) -> int:
+    """Run MyPy through the validation engine."""
+    return _cmd_validation(args, tools="typecheck")
+
+
+def cmd_tester(args: argparse.Namespace) -> int:
+    """Run Pytest through the validation engine when explicitly selected."""
+    return _cmd_validation(args, tools="tester")
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     """Check command: analyze and report without modifying."""
+    tools = getattr(args, "tools", None)
+    if tools is not None:
+        return _cmd_validation(args, tools=tools)
+
     path = Path(args.path)
     json_mode = bool(args.json)
+    if hasattr(args, "timeout"):
+        message = (
+            "Error: --timeout is only supported in validation mode with "
+            "--tools."
+        )
+        print_error(message)
+        if json_mode:
+            safe_print(
+                _json_error_report(path, message, error_type="usage_error")
+            )
+        return EXIT_USAGE_ERROR
     if _path_is_missing(path):
         message = f"Error: Path not found: {path}"
         print_error(message)
@@ -2658,8 +2898,60 @@ def cmd_rules(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _normalize_timeout_argv(argv: list[str]) -> list[str]:
+    """Bind dash-prefixed timeout values so argparse cannot bypass validation.
+
+    For example, ``--timeout -inf`` would otherwise be rejected by argparse as
+    a missing option argument before CoShift can produce a structured validation
+    usage error.  Tokens that are other options (``--...``) or help (``-h``)
+    are left untouched so ordinary missing-value behavior is preserved.
+    """
+    normalized: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if (
+            token.startswith("--")
+            and len(token) >= 3
+            and "--timeout".startswith(token)
+            and index + 1 < len(argv)
+        ):
+            candidate = argv[index + 1]
+            if (
+                candidate.startswith("-")
+                and not candidate.startswith("--")
+                and candidate != "-h"
+            ):
+                normalized.append(f"{token}={candidate}")
+                index += 2
+                continue
+        normalized.append(token)
+        index += 1
+    return normalized
+
+
+def _is_validation_invocation(argv: list[str]) -> bool:
+    """Return whether parsed CLI arguments target validation mode.
+
+    A tentative parse uses argparse's own option and abbreviation resolution
+    with validation-mode choices relaxed, avoiding a duplicate option scanner.
+    Legacy invocations are parsed again by ``main`` with the original
+    constrained choices so existing argparse errors are preserved.
+    """
+    args = build_parser(validation_mode=True).parse_args(
+        _normalize_timeout_argv(list(argv))
+    )
+    command = getattr(args, "command", None)
+    if command in _VALIDATION_COMMANDS:
+        return True
+    return command == "check" and getattr(args, "tools", None) is not None
+
+
+def build_parser(*, validation_mode: bool = False) -> argparse.ArgumentParser:
     """Build the argument parser for the CLI."""
+    rule_choices = (
+        None if validation_mode else [rule.value for rule in RuleID]
+    )
     parser = argparse.ArgumentParser(
         prog="coshift",
         description="Conservative Python code analysis and optimization tool",
@@ -2684,18 +2976,36 @@ def build_parser() -> argparse.ArgumentParser:
         "--enable-rule",
         action="append",
         default=[],
-        choices=[rule.value for rule in RuleID],
+        choices=rule_choices,
         metavar="RULE",
         help=(
             "Explicitly enable an experimental rule (repeatable). Quarantined "
             "rules are rejected."
         ),
     )
+    parser.add_argument(
+        "--timeout",
+        default=argparse.SUPPRESS,
+        metavar="SECONDS",
+        help=(
+            "Per-tool validation timeout in seconds (default: "
+            f"{DEFAULT_TIMEOUT_SECONDS:g}); validation commands only"
+        ),
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
     tree_parser = subparsers.add_parser(
-        "tree", help="Display the current project's Python structure (no analysis)"
+        "tree",
+        help=(
+            "Display the current project's Python structure "
+            "(current directory only; no path argument)"
+        ),
+        description=(
+            "Display the current project's Python structure without analysis. "
+            "Operates on the current working directory and takes no positional "
+            "path argument."
+        ),
     )
     tree_parser.add_argument(
         "--max-files",
@@ -2803,24 +3113,63 @@ def build_parser() -> argparse.ArgumentParser:
     interactive_parser.set_defaults(func=cmd_interactive)
 
     check_parser = subparsers.add_parser(
-        "check", help="Analyze file(s) and report optimizations (no modifications)"
+        "check",
+        help=(
+            "Analyze file(s) and report optimizations, or run selected "
+            "validation tools with --tools"
+        ),
     )
     check_parser.add_argument("path", help="Path to .py file or directory")
-    check_parser.add_argument("--json", action="store_true", help="Output JSON report")
     check_parser.add_argument(
-        "--no-blocked", action="store_true", help="Hide blocked/unverified proposals"
+        "--tools",
+        default=None,
+        metavar="TOOLS",
+        help=(
+            "Run validation-only mode with comma-separated tools "
+            "(lint,typecheck,tester)"
+        ),
     )
     check_parser.add_argument(
-        "--no-diff", action="store_true", help="Hide unified diff"
+        "--timeout",
+        default=argparse.SUPPRESS,
+        metavar="SECONDS",
+        help=(
+            "Per-tool validation timeout in seconds with --tools (default: "
+            f"{DEFAULT_TIMEOUT_SECONDS:g})"
+        ),
     )
     check_parser.add_argument(
-        "--color", action="store_true", help="Enable ANSI color output"
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "Output JSON report (optimization report without --tools; "
+            "validation report with --tools)"
+        ),
+    )
+    check_parser.add_argument(
+        "--no-blocked",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Hide blocked/unverified proposals",
+    )
+    check_parser.add_argument(
+        "--no-diff",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Hide unified diff",
+    )
+    check_parser.add_argument(
+        "--color",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Enable ANSI color output",
     )
     check_parser.add_argument(
         "--enable-rule",
         action="append",
-        default=[],
-        choices=[rule.value for rule in RuleID],
+        default=argparse.SUPPRESS,
+        choices=rule_choices,
         metavar="RULE",
         help=(
             "Explicitly enable an experimental rule (repeatable). Quarantined "
@@ -2828,6 +3177,75 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     check_parser.set_defaults(func=cmd_check)
+
+    def _add_validation_options(
+        target_parser: argparse.ArgumentParser,
+    ) -> None:
+        """Add reporting and explicitly-rejected optimization options."""
+        target_parser.add_argument(
+            "--json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Output validation JSON report",
+        )
+        target_parser.add_argument(
+            "--no-blocked",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Rejected in validation mode",
+        )
+        target_parser.add_argument(
+            "--no-diff",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Rejected in validation mode",
+        )
+        target_parser.add_argument(
+            "--enable-rule",
+            action="append",
+            default=argparse.SUPPRESS,
+            choices=rule_choices,
+            metavar="RULE",
+            help="Rejected in validation mode",
+        )
+        target_parser.add_argument(
+            "--color",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Enable ANSI color output",
+        )
+        target_parser.add_argument(
+            "--timeout",
+            default=argparse.SUPPRESS,
+            metavar="SECONDS",
+            help=(
+                "Per-tool validation timeout in seconds (default: "
+                f"{DEFAULT_TIMEOUT_SECONDS:g})"
+            ),
+        )
+
+    lint_parser = subparsers.add_parser(
+        "lint", help="Run Ruff lint validation on PATH through the validation engine"
+    )
+    lint_parser.add_argument("path", help="Path to .py file or directory")
+    _add_validation_options(lint_parser)
+    lint_parser.set_defaults(func=cmd_lint)
+
+    typecheck_parser = subparsers.add_parser(
+        "typecheck",
+        help="Run MyPy typecheck validation on PATH through the validation engine",
+    )
+    typecheck_parser.add_argument("path", help="Path to .py file or directory")
+    _add_validation_options(typecheck_parser)
+    typecheck_parser.set_defaults(func=cmd_typecheck)
+
+    tester_parser = subparsers.add_parser(
+        "tester",
+        help="Run Pytest validation on PATH through the validation engine",
+    )
+    tester_parser.add_argument("path", help="Path to .py file or directory")
+    _add_validation_options(tester_parser)
+    tester_parser.set_defaults(func=cmd_tester)
 
     diff_parser = subparsers.add_parser(
         "diff", help="Show unified diffs for safe optimizations only"
@@ -2894,9 +3312,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Main CLI entry point."""
-    parser = build_parser()
+    raw_argv = _normalize_timeout_argv(
+        list(sys.argv[1:] if argv is None else argv)
+    )
+    parser = build_parser(
+        validation_mode=_is_validation_invocation(raw_argv)
+    )
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_argv)
+        command = getattr(args, "command", None)
+        if hasattr(args, "timeout") and (
+            command not in _VALIDATION_COMMANDS and command != "check"
+        ):
+            print_error(
+                "Error: --timeout is only supported for validation commands."
+            )
+            return EXIT_USAGE_ERROR
         result = args.func(args)
     except KeyboardInterrupt:
         print_error("Cancelled.")
