@@ -32,6 +32,11 @@ at the time they were written.
 - [Implementation reports](development/implementation-reports/)
 - [Historical development archive](development/archive/README.md)
 
+## Schemas
+
+- [Validation report JSON Schema v1.0](schemas/validation-report-v1.schema.json)
+- [Validation schema usage notes](schemas/README.md)
+
 ## LIST_TO_SET_IN Qualification Notes
 
 `LIST_TO_SET_IN`, `SET_COMP`, `LOOP_TO_COMP`, `DICT_COMP`, and `ANY_ALL_LOOP`

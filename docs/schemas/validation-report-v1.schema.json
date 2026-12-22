@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CoShift Validation Report",
+  "description": "Machine-readable contract for CoShift validation JSON reports with schema_version \"1.0\".",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "mode",
+    "target",
+    "selected_tools",
+    "results",
+    "success",
+    "exit_code",
+    "error",
+    "interrupted",
+    "discovery"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Validation report schema version.",
+      "type": "string",
+      "const": "1.0"
+    },
+    "mode": {
+      "description": "Report mode discriminator.",
+      "type": "string",
+      "const": "validation"
+    },
+    "target": {
+      "description": "Requested and resolved target context. Unresolved target fields are null.",
+      "$ref": "#/$defs/target"
+    },
+    "selected_tools": {
+      "description": "Normalized explicit tool selection, in requested order. May be empty for usage errors.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/tool_name"
+      }
+    },
+    "results": {
+      "description": "Per-tool results in execution order. May be partial or empty for errors and interruptions.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/tool_result"
+      }
+    },
+    "success": {
+      "description": "True when exit_code is 0 and validation succeeded.",
+      "type": "boolean"
+    },
+    "exit_code": {
+      "description": "Validation process exit code: 0 success, 1 validation/tool/discovery failure, 2 usage error, or 130 interrupted.",
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        2,
+        130
+      ]
+    },
+    "error": {
+      "description": "Top-level error message, or null when no top-level error occurred.",
+      "type": ["string", "null"]
+    },
+    "interrupted": {
+      "description": "True when validation was interrupted by the user.",
+      "type": "boolean"
+    },
+    "discovery": {
+      "description": "Discovery issues grouped by outcome bucket.",
+      "$ref": "#/$defs/discovery"
+    }
+  },
+  "$defs": {
+    "tool_name": {
+      "type": "string",
+      "enum": [
+        "lint",
+        "typecheck",
+        "tester"
+      ]
+    },
+    "tool_status": {
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "no_tests",
+        "error",
+        "timeout",
+        "missing_tool"
+      ]
+    },
+    "discovery_issue_kind": {
+      "type": "string",
+      "enum": [
+        "invalid_root",
+        "excluded",
+        "unsafe",
+        "inaccessible",
+        "unexpected"
+      ]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requested_path",
+        "path",
+        "kind",
+        "cwd",
+        "is_project_root"
+      ],
+      "properties": {
+        "requested_path": {
+          "description": "Path requested by the caller, or null when unavailable.",
+          "type": ["string", "null"]
+        },
+        "path": {
+          "description": "Resolved canonical target path, or null when unresolved.",
+          "type": ["string", "null"]
+        },
+        "kind": {
+          "description": "Resolved target kind (directory or file), or null when unresolved.",
+          "type": ["string", "null"],
+          "enum": [
+            "directory",
+            "file",
+            null
+          ]
+        },
+        "cwd": {
+          "description": "Resolved working directory used for tool execution, or null when unresolved.",
+          "type": ["string", "null"]
+        },
+        "is_project_root": {
+          "description": "Whether the resolved directory target is the resolved project root, or null when unresolved.",
+          "type": ["boolean", "null"]
+        }
+      }
+    },
+    "tool_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tool",
+        "status",
+        "exit_code",
+        "duration_ms",
+        "executable",
+        "argv",
+        "stdout",
+        "stderr",
+        "message"
+      ],
+      "properties": {
+        "tool": {
+          "$ref": "#/$defs/tool_name"
+        },
+        "status": {
+          "$ref": "#/$defs/tool_status"
+        },
+        "exit_code": {
+          "description": "External tool exit code, or null when unavailable.",
+          "type": ["integer", "null"]
+        },
+        "duration_ms": {
+          "description": "Observed duration in milliseconds, or null when no executable was available or the tool is missing.",
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "executable": {
+          "description": "Resolved absolute executable path, or null when unavailable or missing.",
+          "type": ["string", "null"]
+        },
+        "argv": {
+          "description": "Argument vector used or planned for the invocation.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "stdout": {
+          "description": "Captured standard output preserved verbatim as a string.",
+          "type": "string"
+        },
+        "stderr": {
+          "description": "Captured standard error preserved verbatim as a string.",
+          "type": "string"
+        },
+        "message": {
+          "description": "CoShift-owned status or error message, or null.",
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "discovery_issue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "kind",
+        "reason"
+      ],
+      "properties": {
+        "path": {
+          "description": "Path associated with the discovery issue.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/discovery_issue_kind"
+        },
+        "reason": {
+          "description": "CoShift-owned explanation for the discovery issue.",
+          "type": "string"
+        }
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "errors",
+        "skipped",
+        "excluded"
+      ],
+      "properties": {
+        "errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_issue"
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_issue"
+          }
+        },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/discovery_issue"
+          }
+        }
+      }
+    }
+  }
+}

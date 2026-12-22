@@ -118,6 +118,33 @@ class TestTreeCommand:
         assert exit_code == 0
         assert "not shown" in captured.out
 
+    def test_tree_cli_contract_accepts_documented_forms_and_rejects_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        root = _make_project(tmp_path)
+        monkeypatch.chdir(root)
+
+        assert cli.main(["tree"]) == 0
+        captured_tree = capsys.readouterr()
+        assert "PROJECT" in captured_tree.out
+        assert captured_tree.err == ""
+
+        assert cli.main(["tree", "--max-files", "400"]) == 0
+        captured_limit = capsys.readouterr()
+        assert "PROJECT" in captured_limit.out
+        assert captured_limit.err == ""
+
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(["tree", "."])
+
+        captured_path = capsys.readouterr()
+        assert exc_info.value.code == 2
+        assert "unrecognized arguments: ." in captured_path.err
+        assert captured_path.out == ""
+
     def test_tree_rejects_a_negative_file_limit(
         self,
         monkeypatch: pytest.MonkeyPatch,

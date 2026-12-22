@@ -23,7 +23,14 @@ coshift/
 ├── transformer.py # Policy-gated AST rewrites → transformed_code
 ├── verifier.py    # Static rule-specific verification → verified: bool
 ├── preview.py     # Diff rendering, human-readable explanations
-├── cli.py         # Entry point, orchestrates pipeline
+├── cli.py         # Entry point, orchestrates optimization and validation modes
+├── validation/    # Explicit external-tool validation subsystem (separate from optimization)
+│   ├── __init__.py
+│   ├── models.py
+│   ├── tools.py
+│   ├── runner.py
+│   ├── engine.py
+│   └── reporting.py
 └── isolation/     # M1.1 separate subsystem (NO core imports)
     ├── __init__.py
     ├── errors.py
@@ -34,7 +41,7 @@ coshift/
 ```
 
 **Import Rules:**
-- `models.py` is imported by ALL core modules (leaf in dependency graph)
+- `models.py` is imported by ALL core optimization modules (leaf in dependency graph)
 - `rules.py` imports only `models.py`
 - `policy.py` imports `models.py` + `rules.py`
 - `analyzer.py` imports only `models.py`
@@ -42,14 +49,54 @@ coshift/
 - `verifier.py` imports `models.py` + `policy.py` + `rules.py`
 - `transformer.py` imports `models.py` + `analyzer.py` + `safety.py` + `policy.py` + `verifier.py`
 - `preview.py` imports only `models.py`
-- `cli.py` imports the pipeline modules to orchestrate the CLI
-- `coshift/isolation/*` imports only the Python standard library and other
-  `coshift.isolation` modules. It must not import `models.py`, `rules.py`,
-  `policy.py`, `analyzer.py`, `safety.py`, `transformer.py`, `verifier.py`,
-  `preview.py`, or `cli.py`.
-- Core modules must not import `coshift.isolation`.
-- Core modules and the isolation package must not import `subprocess`, `ctypes`,
-  or `multiprocessing`, and must not execute analyzed source.
+- `cli.py` imports the optimization pipeline modules and validation report/engine
+  entry points to orchestrate the CLI; `cli.py` is the only core module allowed
+  to import `coshift.validation`.
+- `coshift/validation/*` imports only the Python standard library, other
+  `coshift.validation` modules, and `coshift.discovery`. It must not import
+  `coshift.models`, `rules.py`, `policy.py`, `analyzer.py`, `safety.py`,
+  `transformer.py`, `verifier.py`, `preview.py`, `cli.py`, or
+  `coshift.isolation`. Importing validation models/tools/engine/reporting must
+  not eagerly import `subprocess` or `coshift.validation.runner`.
+- `coshift/isolation/*` imports only the Python standard library, other
+  `coshift.isolation` modules, and the approved `cryptography` dependency
+  explicitly needed by `approval.py` for Ed25519 signature verification. It
+  must not import `coshift.models`, `rules.py`, `policy.py`, `analyzer.py`,
+  `safety.py`, `transformer.py`, `verifier.py`, `preview.py`, `cli.py`,
+  `coshift.discovery`, or `coshift.validation`.
+- Core optimization modules must not import `coshift.isolation`. The isolation
+  package must not import validation modules.
+- `coshift/validation/runner.py` is the **sole** permitted subprocess boundary
+  in the project and must launch tools with `shell=False`. No other core,
+  validation, or isolation module may import `subprocess`, `ctypes`, or
+  `multiprocessing`. No module may execute analyzed source.
+
+## Validation Subsystem Boundaries
+
+The validation subsystem is an explicit unified interface for invoking external
+Ruff, MyPy, and Pytest tools. It is separate from the conservative optimization
+pipeline and must not alter optimization rules or behavior.
+
+- `models.py` defines validation tool/status/result models only.
+- `tools.py` defines the tool registry, safe argument construction, and `PATH`
+  executable discovery. CoShift does not install executables or add fix flags.
+- `runner.py` is the only module allowed to import or use `subprocess`; it uses
+  argument lists with `shell=False` and captures stdout/stderr separately.
+- `engine.py` validates targets and orchestrates each explicitly selected tool
+  once. It may import the runner lazily only when executing a tool.
+- `reporting.py` is pure serialization and terminal formatting: validation JSON
+  schema version `1.0` and deterministic CoShift-owned diagnostics with optional
+  theme styling. It must not execute tools, mutate files, or inspect the
+  filesystem unexpectedly. Raw tool stdout/stderr remain verbatim.
+- Pytest is never run unless explicitly selected by the caller/CLI. Validation
+  must never automatically install tools, fix code, apply changes, or run
+  implicitly from optimization commands.
+- The published validation JSON Schema is
+  `docs/schemas/validation-report-v1.schema.json`; keep it synchronized with the
+  emitted schema version `1.0` contract and contract tests. Do not silently
+  change the schema shape.
+- Dynamic verification remains disabled. Validation tool execution is not an
+  isolation sandbox and must not be presented as one.
 
 ## Development Rules
 1. **Every transformation rule MUST be gated by `rules.py`, `policy.py`, `safety.py`, AND `verifier.py`**
